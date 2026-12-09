@@ -961,3 +961,84 @@ async def test_second_state_directory_on_the_same_phone_is_refused_until_the_fir
         (other / "release-reply").touch()
         await session_ends(second)
         await session_ends(first)
+
+
+# The state-directory lock's advice and the connect budget left after waiting on it.
+
+async def test_busy_session_names_iphone_disconnect_and_its_idle_timeout(tmp_path):
+    first = mcp_session.SessionLock(tmp_path, idle_timeout=600)
+    await first.acquire(1)
+    with pytest.raises(mcp_session.SessionBusy) as caught:
+        await mcp_session.SessionLock(tmp_path).acquire(1)
+    text = str(caught.value)
+    assert f"Another iPhone session (pid {os.getpid()})" in text
+    assert "iphone_disconnect" in text and "10 minutes" in text and "--idle-timeout" in text
+    first.release()
+    never = mcp_session.SessionLock(tmp_path, idle_timeout=0)
+    await never.acquire(1)
+    with pytest.raises(mcp_session.SessionBusy, match="never disconnects on its own"):
+        await mcp_session.SessionLock(tmp_path).acquire(1)
+    never.release()
+
+
+class WaitedLock:
+    def __init__(self, waited):
+        self.waited_seconds = waited
+        self.waited_for = {"pid": 4321} if waited else None
+        self.released = False
+
+    async def acquire(self, timeout):
+        return bool(self.waited_seconds)
+
+    def release(self):
+        self.released = True
+
+
+async def test_connect_timeout_after_a_lock_wait_reports_the_real_budget(monkeypatch):
+    seen = {}
+
+    async def run_controller(args, hold=None, first_connect_timeout=None):
+        seen["first"] = first_connect_timeout
+        raise TimeoutError("Startup did not reach a ready connection within 120s")
+
+    monkeypatch.setattr(cli, "run_controller", run_controller)
+    lock = WaitedLock(12.0)
+    with pytest.raises(TimeoutError) as caught:
+        await mcp_session._start_controller(lock, SimpleNamespace(startup_timeout=120.0), hold=None)
+    assert seen["first"] == 108.0
+    assert "waited 12.0s for pid 4321 to close; 108.0s left to connect" in str(caught.value)
+    assert "--startup-timeout 120s" in str(caught.value)
+    assert lock.released
+
+
+async def test_connect_timeout_without_a_wait_or_after_connecting_is_left_alone(monkeypatch):
+    async def run_controller(args, hold=None, first_connect_timeout=None):
+        if hold is not None:
+            await hold(SimpleNamespace())
+        raise TimeoutError("Startup did not reach a ready connection within 120s")
+
+    async def hold(host):
+        pass
+
+    monkeypatch.setattr(cli, "run_controller", run_controller)
+    for lock, holder in ((WaitedLock(0.0), None), (WaitedLock(12.0), hold)):
+        with pytest.raises(TimeoutError, match="^Startup did not reach a ready connection within 120s$"):
+            await mcp_session._start_controller(lock, SimpleNamespace(startup_timeout=120.0), hold=holder)
+        assert lock.released
+
+
+async def test_real_wait_on_a_closing_session_shortens_only_the_first_connect(tmp_path, monkeypatch):
+    seen = {}
+
+    async def run_controller(args, hold=None, first_connect_timeout=None):
+        seen["first"] = first_connect_timeout
+
+    monkeypatch.setattr(cli, "run_controller", run_controller)
+    old = mcp_session.SessionLock(tmp_path)
+    await old.acquire(1)
+    old.mark_cleaning()
+    asyncio.get_running_loop().call_later(0.3, old.release)
+    new = mcp_session.SessionLock(tmp_path)
+    await mcp_session._start_controller(new, SimpleNamespace(startup_timeout=60.0), hold=None)
+    assert new.waited_for["pid"] == os.getpid()
+    assert 0.2 < new.waited_seconds < 5 and seen["first"] == pytest.approx(60.0 - new.waited_seconds)

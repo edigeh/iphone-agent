@@ -103,15 +103,17 @@ timeout above that.
 | Tool | What it does |
 |---|---|
 | `iphone_capabilities` | Connects, then reports the link, lock state, keep-awake and every available action |
-| `iphone_state` | Accessibility tree of the foreground app, with element bounds in screen points |
+| `iphone_actions` | Lists every action and its parameters without connecting to the phone |
+| `iphone_state` | Compact list of visible/labelled elements with refs (`e1`, `e2`...) and tap points (`full: true` for raw tree) |
 | `iphone_screenshot` | PNG where one pixel is one screen point; `scale: 2` for more detail |
-| `iphone_tap` | Tap at `x`, `y`; long press with `hold_ms` |
-| `iphone_swipe` | Drag from `x1`, `y1` to `x2`, `y2` |
-| `iphone_type` | Type into the focused field, optionally clearing it first |
-| `iphone_press` | `home`, `back`, `app_switch`, `lock`, `unlock`, `volumeup`, `volumedown` |
-| `iphone_open` | Launch an app by bundle ID, or open a URL or deep link |
+| `iphone_tap` | Tap at `x`, `y`; long press with `hold_ms`; optional `observe` read-back |
+| `iphone_tap_element` | Tap an element by snapshot `ref`, visible `label`, or `identifier` (with optional `nth` and `observe`) |
+| `iphone_swipe` | Drag from `x1`, `y1` to `x2`, `y2`; optional `observe` read-back |
+| `iphone_type` | Type into the focused field, optionally clearing it first; optional `observe` read-back |
+| `iphone_press` | `home`, `back`, `app_switch`, `lock`, `unlock`, `volumeup`, `volumedown`; optional `observe` |
+| `iphone_open` | Launch an app by bundle ID, or open a URL or deep link; optional `observe` |
 | `iphone_action` | Any other action from the [reference](docs/reference.md#api-and-actions) |
-| `iphone_disconnect` | Frees the phone when the task is done |
+| `iphone_disconnect` | Frees the phone when the task is done (also cancels an in-flight connect) |
 
 > [!IMPORTANT]
 > The phone must be unlocked. The controller cannot enter Face ID or a passcode,
@@ -211,7 +213,8 @@ and pass its team ID to `setup`.
 <summary><b>Can two agents share one phone?</b></summary>
 
 One controller holds a phone at a time. A second one gets a `PhoneBusy` error
-that says who holds it and how to free it. An MCP session frees the phone when
+that says who holds it and how to free it, or waits for cooperative handoff when
+started with `--wait-for-phone SECONDS`. An MCP session frees the phone when
 the agent calls `iphone_disconnect`, when the client closes, or after 30 idle
 minutes.
 </details>

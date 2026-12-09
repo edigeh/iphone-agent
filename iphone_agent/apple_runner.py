@@ -8,8 +8,10 @@ starting or stopping another test process.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -22,6 +24,14 @@ import aiohttp
 
 from .wda import WDAError
 
+_log = logging.getLogger(__name__)
+
+# Startup phases reported to ``open(on_progress=...)``, in the order they can occur.
+PHASE_CHECKING_LOCK = "checking lock"
+PHASE_MOUNTING_IMAGE = "mounting developer image"
+PHASE_LAUNCHING = "launching runner"
+PHASE_WAITING = "waiting for WDA"
+PHASE_LOCKED = "phone locked"
 
 class AppleRunnerError(RuntimeError):
     pass
@@ -145,8 +155,43 @@ class AppleWDARunner:
         self.process: asyncio.subprocess.Process | None = None
         self.status: dict[str, Any] | None = None
         self.adopted = False
+        # Exit status of the owned xcodebuild once it ended on its own after startup; None while it runs.
+        self.exit_code: int | None = None
+        # Called with that exit status, once, when the owned xcodebuild dies after startup. Not on close().
+        self.on_exit: Callable[[int | None], Any] | None = None
         self._open = False
         self._lock = asyncio.Lock()
+        self._watcher: asyncio.Task[None] | None = None
+        self._on_progress: Callable[[str], Any] | None = None
+
+    @property
+    def exited(self) -> bool:
+        """Whether the xcodebuild this runner started has ended without close(). An adopted WDA never has."""
+        process = self.process
+        return self.exit_code is not None or (process is not None and process.returncode is not None)
+
+    def _progress(self, phase: str) -> None:
+        callback = self._on_progress
+        if callback is None:
+            return
+        try:
+            callback(phase)
+        except Exception:  # A progress listener must not end the startup it reports on.
+            _log.exception("WDA runner progress listener failed on %r", phase)
+
+    async def _watch(self, process: asyncio.subprocess.Process) -> None:
+        code = await process.wait()
+        if self.process is not process:
+            return  # close() stopped it.
+        self.exit_code = code
+        from . import network
+        network.forget_developer_image(self.udid)  # A phone that rebooted unmounted it.
+        _log.warning("Owned WDA xcodebuild exited (%s); see %s%s", code, self.log_path, _exit_reason(self.log_path))
+        if self.on_exit is not None:
+            try:
+                self.on_exit(code)
+            except Exception:
+                _log.exception("WDA runner exit listener failed")
 
     async def __aenter__(self) -> "AppleWDARunner":
         await self.open()
@@ -252,6 +297,11 @@ class AppleWDARunner:
         return value
 
     async def _probe(self, timeout: float = 5.0) -> dict[str, Any] | None:
+        binding = getattr(self.wda, "binding", None)
+        if binding is not None:
+            # A recent CoreDevice check covers the probe, and a new one runs outside its 5 s budget.
+            from .network import VALIDATION_MAX_AGE
+            await binding.validate(max_age=VALIDATION_MAX_AGE)
         try:
             value = await asyncio.wait_for(self.wda.call("GET", "/status"), timeout=timeout)
         except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError):
@@ -266,13 +316,20 @@ class AppleWDARunner:
         # On a locked phone xcodebuild shows "Unlock to Continue" and waits without failing,
         # so the lock is read here, where the caller can be told. Without an answer the launch
         # goes ahead, and open() watches for that wait.
+        self._progress(PHASE_CHECKING_LOCK)
         try:
             locked = await network.device_passcode_required(self.udid, budget)
         except network.NetworkBindingError:
             locked = False
         if locked:
+            self._progress(PHASE_LOCKED)
             raise network.DeviceLockedError("The iPhone is locked, so the WDA runner cannot start on it; unlock the phone")
-        await network.ensure_developer_image(self.udid, budget)
+        self._progress(PHASE_MOUNTING_IMAGE)
+        try:
+            await network.ensure_developer_image(self.udid, budget)
+        except network.DeviceLockedError:
+            self._progress(PHASE_LOCKED)
+            raise
 
     async def _still_locked(self) -> bool:
         """Whether the phone Xcode is waiting on is locked now; Xcode's line stays in the log after an unlock."""
@@ -282,88 +339,109 @@ class AppleWDARunner:
         except network.NetworkBindingError:
             return True  # A phone asleep on Wi-Fi can fail the query; Xcode's own statement stands.
 
-    async def open(self, *, timeout: float = 120.0) -> "AppleWDARunner":
+    async def open(self, *, timeout: float = 120.0,
+                   on_progress: Callable[[str], Any] | None = None) -> "AppleWDARunner":
+        """Adopt or start WDA. ``on_progress`` receives each ``PHASE_*`` as startup reaches it."""
         if timeout <= 0:
             raise ValueError("Startup timeout must be positive")
         async with self._lock:
             if self._open:
-                if self.process is not None and self.process.returncode is not None:
+                if self.exited:
                     raise AppleRunnerError("Owned WDA xcodebuild process exited unexpectedly")
                 return self
-            plan = self._validate_product()
-            await self._verify_signature()
-            existing = await self._probe()
-            if existing is not None:
-                self.status = existing
-                self.adopted = True
-                self._open = True
-                return self
-            await self._prepare_device(timeout)
-            self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
-            _prune_launch_files(self.home)
-            self.log_path = self.home / f"wda-xcodebuild-{uuid.uuid4().hex}.log"
+            self._on_progress = on_progress
             try:
-                self.launch_plan = self._write_launch_plan(plan)
-                fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as log:
-                    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                        "xcodebuild", "test-without-building", "-xctestrun", str(self.launch_plan),
-                        "-destination", f"id={self.udid}",
-                        "-collect-test-diagnostics", "never",
-                        stdout=log, stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                    ))
-                    try:
-                        self.process = await asyncio.shield(spawn)
-                    except asyncio.CancelledError:
-                        # Child creation may outlive cancellation. Take ownership
-                        # before the outer cleanup terminates its process group.
-                        self.process = await spawn
-                        raise
-                deadline = asyncio.get_running_loop().time() + timeout
-                confirm_lock_at = 0.0
-                while True:
-                    process = self.process
-                    if process is None or process.returncode is not None:
-                        code = None if process is None else process.returncode
-                        reason = _exit_reason(self.log_path)
-                        raise (UIAutomationCancelled if reason else AppleRunnerError)(
-                            f"WDA xcodebuild exited before readiness ({code}); see {self.log_path}{reason}")
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        raise AppleRunnerError(f"WDA did not become ready within {timeout:g}s; see {self.log_path}")
-                    status = await self._probe(timeout=min(5.0, remaining))
-                    if status is not None:
-                        await asyncio.sleep(0)
-                        if self.process.returncode is not None:
-                            raise AppleRunnerError(f"WDA xcodebuild exited during readiness; see {self.log_path}")
-                        self.status = status
-                        self._open = True
-                        return self
-                    if (asyncio.get_running_loop().time() >= confirm_lock_at
-                            and XCODE_WAITING_ON_LOCK in _log_tail(self.log_path)):
-                        if await self._still_locked():
-                            from .network import DeviceLockedError
-                            raise DeviceLockedError(
-                                "The iPhone locked while the WDA runner was starting; unlock the phone")
-                        # Unlocked since: Xcode carries on by itself.
-                        confirm_lock_at = asyncio.get_running_loop().time() + LOCK_CONFIRM_INTERVAL
-                    await asyncio.sleep(min(0.5, max(0.0, deadline - asyncio.get_running_loop().time())))
-            except BaseException:
-                if self.process is not None:
-                    await _stop_owned_process(self.process)
-                    self.process = None
-                if self.launch_plan is not None:
-                    self.launch_plan.unlink(missing_ok=True)
-                    self.launch_plan = None
-                raise
+                return await self._start(timeout)
+            finally:
+                self._on_progress = None
+
+    async def _start(self, timeout: float) -> "AppleWDARunner":
+        self.exit_code = None
+        plan = self._validate_product()
+        await self._verify_signature()
+        existing = await self._probe()
+        if existing is not None:
+            self.status = existing
+            self.adopted = True
+            self._open = True
+            return self
+        await self._prepare_device(timeout)
+        self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _prune_launch_files(self.home)
+        self.log_path = self.home / f"wda-xcodebuild-{uuid.uuid4().hex}.log"
+        try:
+            self._progress(PHASE_LAUNCHING)
+            self.launch_plan = self._write_launch_plan(plan)
+            fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as log:
+                spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+                    "xcodebuild", "test-without-building", "-xctestrun", str(self.launch_plan),
+                    "-destination", f"id={self.udid}",
+                    "-collect-test-diagnostics", "never",
+                    stdout=log, stderr=asyncio.subprocess.STDOUT,
+                    start_new_session=True,
+                ))
+                try:
+                    self.process = await asyncio.shield(spawn)
+                except asyncio.CancelledError:
+                    # Child creation may outlive cancellation. Take ownership
+                    # before the outer cleanup terminates its process group.
+                    self.process = await spawn
+                    raise
+            self._progress(PHASE_WAITING)
+            deadline = asyncio.get_running_loop().time() + timeout
+            confirm_lock_at = 0.0
+            while True:
+                process = self.process
+                if process is None or process.returncode is not None:
+                    code = None if process is None else process.returncode
+                    reason = _exit_reason(self.log_path)
+                    raise (UIAutomationCancelled if reason else AppleRunnerError)(
+                        f"WDA xcodebuild exited before readiness ({code}); see {self.log_path}{reason}")
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise AppleRunnerError(f"WDA did not become ready within {timeout:g}s; see {self.log_path}")
+                status = await self._probe(timeout=min(5.0, remaining))
+                if status is not None:
+                    await asyncio.sleep(0)
+                    if self.process.returncode is not None:
+                        raise AppleRunnerError(f"WDA xcodebuild exited during readiness; see {self.log_path}")
+                    self.status = status
+                    self._open = True
+                    self._watcher = asyncio.create_task(self._watch(self.process),
+                                                        name="iphone-agent-wda-runner-watch")
+                    return self
+                if (asyncio.get_running_loop().time() >= confirm_lock_at
+                        and XCODE_WAITING_ON_LOCK in _log_tail(self.log_path)):
+                    if await self._still_locked():
+                        self._progress(PHASE_LOCKED)
+                        from .network import DeviceLockedError
+                        raise DeviceLockedError(
+                            "The iPhone locked while the WDA runner was starting; unlock the phone")
+                    # Unlocked since: Xcode carries on by itself.
+                    confirm_lock_at = asyncio.get_running_loop().time() + LOCK_CONFIRM_INTERVAL
+                await asyncio.sleep(min(0.5, max(0.0, deadline - asyncio.get_running_loop().time())))
+        except BaseException:
+            from . import network
+            network.forget_developer_image(self.udid)  # The retry checks the image again.
+            if self.process is not None:
+                await _stop_owned_process(self.process)
+                self.process = None
+            if self.launch_plan is not None:
+                self.launch_plan.unlink(missing_ok=True)
+                self.launch_plan = None
+            raise
 
     async def close(self) -> None:
         async with self._lock:
             process, self.process = self.process, None
+            watcher, self._watcher = self._watcher, None
             self._open = False
             self.status = None
             self.adopted = False
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             try:
                 if process is not None:
                     await _stop_owned_process(process)

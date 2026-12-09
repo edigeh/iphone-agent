@@ -371,7 +371,7 @@ async def test_notification_cancellation_stops_backup_and_does_not_mask_backup_t
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set() and store._poll_task is None
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="sms_watch initial backup timed out after 0.01 s"):
         await store.wait_for_messages(timeout=0.01)
 
     async def broken_refresh():

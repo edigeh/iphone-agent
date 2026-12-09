@@ -235,3 +235,97 @@ async def test_work_in_progress_keeps_nudging_past_the_idle_limit(keepers, clock
 def test_defaults_are_ten_second_nudges_until_thirty_idle_minutes():
     keeper = ActivityKeepAwake(FakeWDA())
     assert (keeper.interval, keeper.idle_limit) == (10.0, 1800.0)
+
+
+# Telling the host when nudges keep failing on the link.
+
+async def test_two_lost_nudges_in_a_row_tell_the_host_once(keepers):
+    from iphone_agent.network import WDATransportError
+    wda = FakeWDA()
+    lost = []
+    wda.lock_failures = [WDATransportError("link down")] * 4
+    keeper = await started(keepers, wda, on_connection_lost=lost.append)
+    await wait_until(lambda: not wda.lock_failures)
+    assert len(lost) == 1 and isinstance(lost[0], WDATransportError)
+    await wait_until(lambda: wda.nudges)
+    assert keeper.status["consecutiveTransportFailures"] == 0
+    # After a success a new streak of failures reports again.
+    wda.lock_failures = [ConnectionResetError("again")] * 2
+    await wait_until(lambda: len(lost) == 2)
+
+
+async def test_one_lost_nudge_or_a_refused_one_does_not_start_recovery(keepers):
+    from iphone_agent.network import WDATransportError
+    from iphone_agent.wda import WDAError
+    wda = FakeWDA()
+    lost = []
+    # Failures that WDA answered are not a lost link, and they break a streak.
+    wda.lock_failures = [WDATransportError("blip"), WDAError("GET", "/wda/locked", 500, "unknown error", "x"),
+                         WDATransportError("blip")]
+    await started(keepers, wda, on_connection_lost=lost.append)
+    await wait_until(lambda: not wda.lock_failures and wda.nudges)
+    assert lost == []
+
+
+async def test_nudges_that_hang_count_as_a_lost_link(keepers):
+    wda = FakeWDA()
+    wda.nudge_hangs = True
+    lost = []
+    await started(keepers, wda, on_connection_lost=lost.append)
+    await wait_until(lambda: len(lost) == 1)
+    assert isinstance(lost[0], TimeoutError)
+
+
+async def test_an_async_recovery_runs_on_its_own_and_may_close_the_keeper(keepers):
+    wda = FakeWDA()
+    wda.lock_failures = [ConnectionResetError("gone")] * 100
+    closed = asyncio.Event()
+    keeper = None
+
+    async def recover(error):
+        await keeper.close()  # A reconnect closes the old keeper; that must not cancel the recovery itself.
+        closed.set()
+
+    keeper = await started(keepers, wda, on_connection_lost=recover)
+    await asyncio.wait_for(closed.wait(), WAIT)
+    assert not keeper.status["active"]
+
+
+async def test_a_failing_listener_does_not_stop_the_keeper(keepers):
+    wda = FakeWDA()
+    wda.lock_failures = [ConnectionResetError("gone")] * 2
+
+    def broken(error):
+        raise RuntimeError("listener bug")
+
+    await started(keepers, wda, on_connection_lost=broken)
+    await wait_until(lambda: wda.nudges)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, True])
+def test_connection_lost_threshold_must_be_a_positive_count(value):
+    with pytest.raises(ValueError, match="connection_lost_after"):
+        ActivityKeepAwake(FakeWDA(), connection_lost_after=value)
+
+
+async def test_one_nudge_over_the_paired_network_needs_at_most_one_coredevice_check(monkeypatch, keepers):
+    from iphone_agent import network
+    checks = []
+
+    async def details(udid, timeout):
+        checks.append(udid)
+        return {"result": {"identifier": "core", "hardwareProperties": {"udid": udid},
+                           "connectionProperties": {"pairingState": "paired", "tunnelState": "connected",
+                                                    "tunnelIPAddress": "192.0.2.5"}}}
+
+    async def request(self, method, path, body=None):
+        if path == "/session":
+            return {"sessionId": "s"}
+        return False if path == "/wda/locked" else {}
+
+    monkeypatch.setattr(network, "_coredevice_details", details)
+    monkeypatch.setattr(network.WDAClient, "call", request)
+    client = network.BoundWDAClient(network.NetworkBinding("PHONE", "http://192.0.2.5:8100"))
+    keeper = ActivityKeepAwake(client, interval=60)
+    assert await keeper.nudge()
+    assert len(checks) == 1

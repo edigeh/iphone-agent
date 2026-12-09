@@ -34,6 +34,24 @@ class AuditLogBusy(BlockingIOError):
 
 
 ROTATE_BYTES = 8 * 1024 * 1024
+# Values under these field names may hold user content; the journal keeps only their digest.
+SENSITIVE_FIELDS = frozenset({"params", "result", "text", "content", "body", "password", "passcode",
+                              "token", "secret", "clipboard", "error"})
+ERROR_SUMMARY_CHARS = 200
+
+
+def _safe_fields(fields):
+    safe = {}
+    for key, value in fields.items():
+        if key in SENSITIVE_FIELDS:
+            safe[f"{key}_sha256"] = digest(value)
+        elif key == "error_summary":
+            if value is not None:
+                text = " ".join(str(value).split())
+                safe[key] = text if len(text) <= ERROR_SUMMARY_CHARS else text[:ERROR_SUMMARY_CHARS - 1] + "…"
+        else:
+            safe[key] = value
+    return safe
 
 
 class AuditLog:
@@ -68,8 +86,7 @@ class AuditLog:
                 if reason is None:
                     self.last = records[-1]["hash"] if records else "0" * 64
                     return
-                self.set_aside = self.path.with_name(
-                    f"{self.path.stem}-{reason}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}{self.path.suffix}")
+                self.set_aside = self._set_aside_name(reason)
                 os.replace(self.path, self.set_aside)
                 os.close(self.fd)
             except BlockingIOError as exc:
@@ -79,6 +96,39 @@ class AuditLog:
             except BaseException:
                 os.close(self.fd)
                 raise
+
+    def _set_aside_name(self, reason):
+        name = f"{self.path.stem}-{reason}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        candidate, index = self.path.with_name(name + self.path.suffix), 1
+        while candidate.exists():
+            index += 1
+            candidate = self.path.with_name(f"{name}-{index}{self.path.suffix}")
+        return candidate
+
+    def _rotate(self):
+        """Set the full journal aside and continue on a new chain without releasing the writer lock."""
+        import fcntl
+        set_aside = self._set_aside_name("full")
+        os.replace(self.path, set_aside)
+        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise AuditLogBusy(f"Another iphone-agent controller took {self.path} during rotation.") from exc
+        os.close(self.fd)
+        self.fd, self.last, self.set_aside = fd, "0" * 64, set_aside
+
+    @staticmethod
+    def summary(path):
+        """Verify a journal and describe it; a missing journal is reported, not treated as empty."""
+        if not Path(path).exists():
+            return {"valid": True, "journal": "missing", "records": 0, "unresolved": []}
+        records = AuditLog.verify(path)
+        starts = {r.get("request_id") for r in records if r["event"] == "request"}
+        ends = {r.get("request_id") for r in records if r["event"] == "result"}
+        return {"valid": True, "journal": "present", "records": len(records),
+                "unresolved": sorted(starts - ends - {None})}
 
     @staticmethod
     def verify(path):
@@ -96,7 +146,11 @@ class AuditLog:
         return records
 
     def append(self, event, **fields):
-        record = {"time_ns": time.time_ns(), "event": event, "previous": self.last, **fields}
+        """Fields named in SENSITIVE_FIELDS are stored as digests; ``error_summary`` is
+        whitespace-collapsed and truncated, and must already be free of user content."""
+        if os.fstat(self.fd).st_size > ROTATE_BYTES:
+            self._rotate()
+        record = {"time_ns": time.time_ns(), "event": event, "previous": self.last, **_safe_fields(fields)}
         record["hash"] = digest(record)
         payload = canonical(record) + b"\n"
         # Lock is held for the journal lifetime; no other controller may append concurrently.

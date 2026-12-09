@@ -78,7 +78,9 @@ async def test_no_usable_idle_timeout_keeps_the_session_until_close(idle_timeout
     events = []
     host = cli.DeferredHost(arguments(idle_timeout), start=starter(events))
     await host.execute("state")
-    assert host._idle_task is None
+    assert host._idle_timeout is None
+    await asyncio.sleep(0.3)  # The watch still runs, for handoff requests, but never times out.
+    assert "cleanup" not in events
     await host.close()
     assert events == ["start", ("execute", "state"), "cleanup"]
 
@@ -295,3 +297,85 @@ async def test_a_call_waiting_on_a_closing_connection_does_not_reconnect_once_sh
         await waiting
     await closing
     assert events.count("start") == 1
+
+
+class HandoffLock:
+    """A phone lock whose handoff request the test controls."""
+
+    def __init__(self):
+        self.request = None
+
+    def handoff_requested(self):
+        return self.request
+
+
+def lock_starter(events, lock, delay=0.0):
+    async def start(args, hold, **options):
+        events.append("start")
+        phone = Host(events, delay)
+        phone.phone_lock = lock
+        phone.media = SimpleNamespace(busy=False)
+        try:
+            await hold(phone)
+        finally:
+            events.append("cleanup")
+
+    return start
+
+
+async def test_idle_session_yields_early_when_another_controller_asks(monkeypatch):
+    monkeypatch.setattr(cli, "HANDOFF_CHECK_INTERVAL", 0.02)
+    monkeypatch.setattr(cli, "HANDOFF_MIN_IDLE", 0.1)
+    events, lock = [], HandoffLock()
+    host = cli.DeferredHost(arguments(3600), start=lock_starter(events, lock))
+    await host.execute("state")
+    await asyncio.sleep(0.2)
+    assert "cleanup" not in events  # Nobody asked; the hour-long idle timeout is far away.
+    lock.request = {"pid": 4321, "mode": "serve"}
+    await until(lambda: "cleanup" in events, limit=2)
+    assert await host.execute("screenshot") == "screenshot"  # The next call connects again.
+    assert events.count("start") == 2
+    await host.close()
+
+
+async def test_handoff_waits_for_a_running_call_and_a_recording(monkeypatch):
+    monkeypatch.setattr(cli, "HANDOFF_CHECK_INTERVAL", 0.02)
+    monkeypatch.setattr(cli, "HANDOFF_MIN_IDLE", 0.0)
+    monkeypatch.setattr(cli, "IDLE_RECHECK_INTERVAL", 0.05)
+    events, lock = [], HandoffLock()
+    lock.request = {"pid": 4321}
+    host = cli.DeferredHost(arguments(None), start=lock_starter(events, lock, delay=0.4))
+    await host.execute("state")  # A call, slow enough to overlap several checks.
+    running = asyncio.create_task(host.execute("type_text"))
+    await asyncio.sleep(0.2)
+    assert "cleanup" not in events
+    await running
+    host._ready.result().media.busy = True
+    await asyncio.sleep(0.2)
+    assert "cleanup" not in events  # A recording keeps the phone even when asked.
+    host._ready.result().media.busy = False
+    await until(lambda: "cleanup" in events, limit=2)
+    await host.close()
+
+
+async def test_disconnect_stops_a_connect_that_is_still_starting():
+    events = []
+    started = asyncio.Event()
+
+    async def start(args, hold, **options):
+        events.append("start")
+        started.set()
+        try:
+            await asyncio.sleep(3600)  # A runner that takes minutes to answer.
+        finally:
+            events.append("cleanup")
+
+    host = cli.DeferredHost(arguments(None), start=start)
+    calling = asyncio.create_task(host.execute("state"))
+    await started.wait()
+    result = await asyncio.wait_for(host.disconnect(), 2)
+    assert result["disconnected"] is True and "still starting" in result["detail"]
+    with pytest.raises(cli.ConnectionUnavailable, match="cancelled"):
+        await calling
+    assert events == ["start", "cleanup"]
+    await host.close()

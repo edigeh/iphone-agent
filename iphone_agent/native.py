@@ -7,6 +7,7 @@ import math
 import plistlib
 import signal
 import sys
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -28,6 +29,36 @@ from pymobiledevice3.remote.remotexpc import remoted_handshake_uuid
 
 from .native_ax import AX_SERVICE, NativeAX
 from .native_input import NativeInput
+from .wda import LOCK_SECONDS
+
+# A verified touch transform is reused for this long. Rotation, failed input and an
+# explicit screen_geometry call all take a fresh AX snapshot sooner.
+TOUCH_GEOMETRY_TTL = 2.0
+# After a Unicode paste, wait at most this long for the focused field to show the text
+# before restoring the user's clipboard.
+PASTE_CONFIRM_SECONDS = 0.5
+PASTE_FALLBACK_SECONDS = 0.15
+# WDA's app-switch drag: 50 ms press, 1000 points/s, 200 ms hold at the end.
+APP_SWITCH_PRESS_MS = 50
+APP_SWITCH_HOLD_MS = 200
+APP_SWITCH_POINTS_PER_SECOND = 1000
+
+
+def printable_key(code, meta_state=0):
+    """Text an Android printable key code types, matching the WDA backend; None when not printable."""
+    shift = bool(meta_state & 0xC1)
+    if 29 <= code <= 54:
+        return chr(code + (36 if shift ^ bool(meta_state & 0x100000) else 68))
+    if 7 <= code <= 16:
+        return ")!@#$%^&*("[code - 7] if shift else str(code - 7)
+    if 144 <= code <= 153:
+        return str(code - 144)
+    punctuation = {55: ",<", 56: ".>", 68: "`~", 69: "-_", 70: "=+", 71: "[{",
+                   72: "]}", 73: "\\|", 74: ";:", 75: "'\"", 76: "/?"}
+    if code in punctuation:
+        return punctuation[code][int(shift)]
+    return {17: "*", 18: "#", 62: " ", 77: "@", 81: "+", 154: "/", 155: "*", 156: "-",
+            157: "+", 158: ".", 162: "(", 163: ")"}.get(code)
 
 HID_COORDINATE_MAX = 65535
 
@@ -84,6 +115,7 @@ class NativeClient:
         self.rsd, self.udid, self.timeout = rsd, udid, timeout
         self.width_points, self.height_points = width_points, height_points
         self._geometry = None
+        self._geometry_at = None
         self._owns_connection, self._open, self._rsd_closed = False, False, False
         self._lifecycle_lock = asyncio.Lock()
         self.ax = NativeAX(rsd, timeout=timeout)
@@ -227,6 +259,7 @@ class NativeClient:
             self.width_points = self.height_points = None
             raise NativeUnsupported("fresh AX geometry generation is required")
         self._geometry = TouchGeometry(width, height, rotation, generation)
+        self._geometry_at = time.monotonic()
         return {"width": width, "height": height}
 
     async def _screen_size(self):
@@ -253,10 +286,25 @@ class NativeClient:
             raise RuntimeError("native screenshot returned no image bytes")
         return base64.b64encode(image).decode("ascii")
 
+    async def _touch_geometry(self):
+        """The cached verified transform while fresh, else one from a new AX snapshot."""
+        geometry = self._geometry
+        if geometry is None or self._geometry_at is None or not 0 <= time.monotonic() - self._geometry_at <= TOUCH_GEOMETRY_TTL:
+            await self.screen_geometry()
+            geometry = self._geometry
+        return geometry
+
+    def invalidate_geometry(self):
+        self._geometry = self._geometry_at = None
+
     async def touch_actions(self, actions):
         await self._require(AX_SERVICE, UniversalHIDServiceService.SERVICE_NAME, DisplayService.SERVICE_NAME)
-        await self.screen_geometry()
-        return await self.input.actions(actions, self._geometry.normalize)
+        geometry = await self._touch_geometry()
+        try:
+            return await self.input.actions(actions, geometry.normalize)
+        except BaseException:
+            self.invalidate_geometry()
+            raise
 
     async def tap(self, x, y):
         return await self.touch_actions([{"type": "pointerDown", "x": x, "y": y}, {"type": "pause", "duration": 50}, {"type": "pointerUp", "x": x, "y": y}])
@@ -381,14 +429,43 @@ class NativeClient:
                 raise RuntimeError("clipboard SET did not return change identity; refusing ambiguous restore")
             try:
                 await self._keyboard(([[KEY_LEFT_GUI, KEY_A], [KEY_BACKSPACE]] if clear else []) + [[KEY_LEFT_GUI, KEY_V]])
-                await asyncio.sleep(0.15)
+                await self._await_paste(text)
             finally:
                 current = await self._clipboard_snapshot()
                 if self._clipboard_identity(current) == identity:
                     await self._clipboard_set(items, old["pasteboard"].get("sourceMetadata"))
 
+    def _focused_text(self, state):
+        stack = [state["a11y_tree"]]
+        while stack:
+            node = stack.pop()
+            if node.get("focused"):
+                return node.get("text")
+            stack.extend(node.get("children", []))
+        return None
+
+    async def _await_paste(self, text):
+        """Wait until the focused field shows the pasted text, or a bounded time, before the clipboard is restored."""
+        started = time.monotonic()
+        deadline = started + PASTE_CONFIRM_SECONDS
+        try:
+            await self._require(AX_SERVICE)
+            while True:
+                async with asyncio.timeout(max(0.01, deadline - time.monotonic())):
+                    value = self._focused_text(await self.ax.snapshot())
+                if isinstance(value, str) and text in value:
+                    return
+                if time.monotonic() >= deadline:
+                    return
+                await asyncio.sleep(0.05)
+        except Exception:
+            # Without a readable focused field, fall back to the fixed paste allowance.
+            remaining = PASTE_FALLBACK_SECONDS - (time.monotonic() - started)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
     async def _button(self, name):
-        buttons = {"home": (0x0C, 0x40, .05), "lock": (0x0C, 0x30, .5), "volumeup": (0x0C, 0xE9, .05), "volumedown": (0x0C, 0xEA, .05), "siri": (0x0C, 0xCF, 1.0)}
+        buttons = {"home": (0x0C, 0x40, .05), "lock": (0x0C, 0x30, LOCK_SECONDS), "volumeup": (0x0C, 0xE9, .05), "volumedown": (0x0C, 0xEA, .05), "siri": (0x0C, 0xCF, 1.0)}
         if name not in buttons:
             raise NativeUnsupported(f"unsupported hardware button {name}")
         await self._require(IndigoHIDService.SERVICE_NAME)
@@ -400,12 +477,23 @@ class NativeClient:
             finally:
                 await service.send_button(page, usage, HID_BUTTON_STATE_UP)
 
-    async def key(self, key_code):
+    async def key(self, key_code, meta_state=0):
+        if isinstance(meta_state, bool) or not isinstance(meta_state, int) or not 0 <= meta_state <= 0xFFFFFFFF:
+            raise ValueError("metaState must be an unsigned 32-bit integer")
         usages = {66: KEY_ENTER, 67: KEY_BACKSPACE, 61: KEY_TAB, 111: KEY_ESC, 21: KEY_LEFT, 22: KEY_RIGHT, 19: KEY_UP, 20: KEY_DOWN}
         if key_code in usages:
             return await self._keyboard([[usages[key_code]]])
         if key_code in (3, 4):
             return await self.global_action("home" if key_code == 3 else "back")
+        if isinstance(key_code, int) and not isinstance(key_code, bool):
+            if key_code == 187:
+                return await self.global_action("app_switch")
+            # Standalone modifier keys carry no input, as in the WDA backend.
+            if 57 <= key_code <= 60 or 113 <= key_code <= 115 or 117 <= key_code <= 118:
+                return None
+            text = printable_key(key_code, meta_state)
+            if text is not None:
+                return await self.type_text(text)
         return await self._button({24: "volumeup", 25: "volumedown"}.get(key_code, key_code))
 
     async def global_action(self, name):
@@ -414,20 +502,27 @@ class NativeClient:
             return await self._button(name)
         if name not in {"back", "app_switch"}:
             raise NativeUnsupported(f"native global action {name!r} has no verified contract")
-        width, height = await self._screen_size()
-        geometry = self._geometry
+        await self._require(AX_SERVICE)
+        geometry = await self._touch_geometry()
+        width, height = geometry.width, geometry.height
         await self._require(UniversalHIDServiceService.SERVICE_NAME, DisplayService.SERVICE_NAME)
         if name == "back":
             actions = [{"type": "pointerDown", "x": 5, "y": height / 2},
                        {"type": "pointerMove", "x": width * .65, "y": height / 2, "duration": 300},
                        {"type": "pointerUp", "x": width * .65, "y": height / 2}]
         else:
-            x, end = width / 2, height * .45
-            actions = [{"type": "pointerDown", "x": x, "y": height - 1},
-                       {"type": "pointerMove", "x": x, "y": end, "duration": 200},
-                       {"type": "pause", "duration": 1000},
+            x, start, end = math.floor(width / 2), height - 1, math.floor(height * .45)
+            travel = round((start - end) * 1000 / APP_SWITCH_POINTS_PER_SECOND)
+            actions = [{"type": "pointerDown", "x": x, "y": start},
+                       {"type": "pause", "duration": APP_SWITCH_PRESS_MS},
+                       {"type": "pointerMove", "x": x, "y": end, "duration": travel},
+                       {"type": "pause", "duration": APP_SWITCH_HOLD_MS},
                        {"type": "pointerUp", "x": x, "y": end}]
-        return await self.input.actions(actions, geometry.normalize)
+        try:
+            return await self.input.actions(actions, geometry.normalize)
+        except BaseException:
+            self.invalidate_geometry()
+            raise
 
     async def orientation(self, value=None):
         accepted = {"portrait", "portraitUpsideDown", "landscapeLeft", "landscapeRight"}
@@ -436,7 +531,7 @@ class NativeClient:
         await self._require(OrientationService.SERVICE_NAME)
         if value is not None:
             self.width_points = self.height_points = None
-            self._geometry = None
+            self.invalidate_geometry()
         payload = {"currentOrientation": {}} if value is None else {"changeOrientation": {"_0": value}}
         async with self._service(OrientationService) as service:
             result = await service.service.send_receive_request({"featureIdentifier": ORIENTATION_FEATURE, "messageType": "OrientationRequest", "payload": payload})
@@ -524,11 +619,15 @@ class NativeClient:
                 raise ValueError("text must be at most 1 MiB UTF-8")
             return await self.type_text(text, clear=bool(p.get("clear")))
         if action == "key":
-            return await self.key(p.get("key_code", p.get("name")))
+            return await self.key(p.get("key_code", p.get("name")), p.get("metaState", 0))
         if action == "global_action":
             return await self.global_action(p.get("name", p.get("action")))
-        if action in {"launch_app", "deep_link"}:
-            return await self.launch_app(bundle, p.get("url") if action == "deep_link" else None)
+        if action == "launch_app":
+            return await self.launch_app(bundle)
+        if action == "deep_link":
+            if p.get("action"):
+                raise ValueError("iOS deep links do not support Android intent actions")
+            return await self.launch_app(bundle, p.get("deepLink", p.get("url")))
         if action == "stop_app":
             return await self.stop_app(bundle)
         if action in {"orientation", "orientation_set"}:

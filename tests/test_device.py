@@ -210,3 +210,89 @@ async def test_paths_and_links_are_confined(fake):
     service.attrs["/Documents"] = {"st_ifmt": "S_IFLNK", "LinkTarget": "/private"}
     with pytest.raises(RuntimeError, match="Symbolic link"):
         await device._check_no_symlink(service, "/Documents/a.txt")
+
+
+def coredevice_inventory(*devices):
+    return {"info": {"outcome": "success"}, "result": {"devices": list(devices)}}
+
+
+def coredevice_record(udid, *, pairing="paired", transport="localNetwork", mode="enabled"):
+    return {"identifier": f"id-{udid}", "hardwareProperties": {"udid": udid, "productType": "iPhone16,1",
+                                                                "platform": "iOS"},
+            "deviceProperties": {"name": f"Phone {udid}", "osVersionNumber": "18.2", "developerModeStatus": mode},
+            "connectionProperties": {"pairingState": pairing, "transportType": transport, "tunnelState": "disconnected"}}
+
+
+@pytest.mark.asyncio
+async def test_device_listing_adds_lockdown_details_and_paired_network_phones(fake, monkeypatch):
+    from iphone_agent import network
+    fake.client.values.update(ProductType="iPhone15,2", ProductVersion="17.5")
+
+    async def developer_mode():
+        return True
+
+    fake.client.get_developer_mode_status = developer_mode
+
+    async def query(udid, timeout, kind):
+        assert kind == "devices"
+        return coredevice_inventory(coredevice_record("abc-123", transport="wired"), coredevice_record("WIFI-1"),
+                                    coredevice_record("UNPAIRED", pairing="unpaired"))
+
+    monkeypatch.setattr(network, "_coredevice_query_once", query)
+    listed = await module.DeviceServices.describe_all()
+    usb, wifi = listed
+    assert usb == {"udid": "abc-123", "connection_type": "USB", "device_id": 1, "name": "Test iPhone",
+                   "model": "iPhone15,2", "ios_version": "17.5", "paired": True, "developer_mode": True,
+                   "coredevice": True, "tunnel_state": "disconnected"}
+    assert wifi["udid"] == "WIFI-1" and wifi["connection_type"] == "Network" and wifi["paired"] is True
+    assert (wifi["name"], wifi["model"], wifi["ios_version"], wifi["developer_mode"]) == (
+        "Phone WIFI-1", "iPhone16,1", "18.2", True)
+    assert fake.client.closed and fake.connections[0]["autopair"] is False
+
+
+@pytest.mark.asyncio
+async def test_device_listing_keeps_a_phone_it_cannot_read_and_works_without_coredevice(fake, monkeypatch):
+    from iphone_agent import network
+
+    async def refused(**kwargs):
+        raise ConnectionRefusedError("lockdown refused")
+
+    async def no_devicectl(*_):
+        raise FileNotFoundError("xcrun")
+
+    monkeypatch.setattr(module, "create_using_usbmux", refused)
+    monkeypatch.setattr(network, "_coredevice_query_once", no_devicectl)
+    listed = await module.DeviceServices.describe_all()
+    assert len(listed) == 1
+    entry = listed[0]
+    assert (entry["udid"], entry["connection_type"]) == ("abc-123", "USB")
+    assert entry["paired"] is None and entry["name"] is None and "lockdown refused" in entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_unpaired_phone_lists_its_public_details_without_developer_mode(fake, monkeypatch):
+    from iphone_agent import network
+    fake.client.paired = False
+
+    async def must_not_ask():
+        raise AssertionError("developer mode needs pairing")
+
+    fake.client.get_developer_mode_status = must_not_ask
+
+    async def empty(*_):
+        return coredevice_inventory()
+
+    monkeypatch.setattr(network, "_coredevice_query_once", empty)
+    entry, = await module.DeviceServices.describe_all()
+    assert entry["paired"] is False and entry["developer_mode"] is None and entry["name"] == "Test iPhone"
+
+
+@pytest.mark.asyncio
+async def test_developer_mode_reads_the_amfi_domain(fake):
+    async def developer_mode():
+        return False
+
+    fake.client.get_developer_mode_status = developer_mode
+    device = module.DeviceServices("abc-123")
+    assert await device.developer_mode() is False
+    await device.close()

@@ -1,34 +1,16 @@
 import asyncio
 import base64
 import uuid
-from contextlib import nullcontext
-from . import __version__
+from contextlib import asynccontextmanager, nullcontext
+from . import __version__, actions
 from .audit import digest, json_safe
+from .axtree import compact_state, resolve_element
 from .wda import WDAError
 
 
-RPC_ACTIONS = {
-    "portal.Tap": "tap", "portal.Swipe": "swipe", "portal.Global": "global_action",
-    "portal.App": "launch_app", "portal.Install": "install", "portal.Packages": "packages",
-    "portal.Screenshot": "screenshot", "portal.State": "state", "portal.Version": "version",
-    "portal.Time": "time", "portal.Reset": "reset", "portal.KeyboardInput": "type_text",
-    "portal.KeyboardClear": "clear_text", "portal.KeyboardKey": "key",
-    "keyboard.Input": "type_text", "keyboard.Clear": "clear_text", "keyboard.Key": "key",
-    "app.Stop": "stop_app", "app.DeepLink": "deep_link", "app.Uninstall": "uninstall", "app.Reset": "app_reset",
-    "files.List": "files_list", "files.Fetch": "files_fetch", "files.Push": "files_push", "files.Delete": "files_delete",
-    "timezone.Get": "timezone_get", "timezone.Set": "timezone_set",
-    "location.Get": "location_get", "location.Set": "location_set", "location.Reset": "location_reset",
-    "clipboard.Get": "clipboard_get", "clipboard.Set": "clipboard_set",
-    "sockstun.Connect": "proxy_connect", "sockstun.Disconnect": "proxy_disconnect", "sockstun.Stats": "proxy_stats",
-    "webrtc.Offer": "webrtc_offer", "webrtc.Ice": "webrtc_ice", "webrtc.Keepalive": "webrtc_keepalive",
-    "webrtc.Requestframe": "webrtc_requestframe", "webrtc.Rtcconfiguration": "webrtc_configuration",
-    "sms.Get": "sms_get", "sms.List": "sms_list", "sms.Subscriptions": "sms_subscriptions",
-    "sms.Send": "sms_send", "sms.Sendstatus": "sms_sendstatus",
-}
-
-USB_ACTIONS = {"info", "packages", "time", "timezone_get", "timezone_set", "install", "uninstall",
-               "files_list", "files_read", "files_write", "files_fetch", "files_push", "files_delete",
-               "sms_refresh", "sms_watch", "reset"}
+# Derived from the action table so MCP, HTTP and JSON-RPC accept the same names.
+RPC_ACTIONS = actions.RPC_ACTIONS
+USB_ACTIONS = actions.USB_ACTIONS
 
 
 class Unsupported(RuntimeError):
@@ -43,28 +25,15 @@ class PhoneLocked(RuntimeError):
     pass
 
 
+class SessionStale(ConnectionUnavailable):
+    """The session failed while this call waited for its lane; the call never reached the phone."""
+
+
 # Input on a locked phone lands on the lock screen, so these are refused with the reason instead.
-INPUT_ACTIONS = frozenset({"tap", "swipe", "long_press", "touch_actions", "tap_element", "type_text", "clear_text",
-                           "key", "launch_app", "deep_link"})
+INPUT_ACTIONS = actions.INPUT_ACTIONS
 
 # What a caller that left a parameter out is told.
-USAGE = {
-    "tap": "tap takes x and y in screen points",
-    "long_press": "long_press takes x and y in screen points and an optional durationMs",
-    "swipe": "swipe takes x1, y1, x2, y2 in screen points and an optional durationMs",
-    "tap_element": "tap_element takes the accessibility identifier of one element",
-    "touch_actions": "touch_actions takes actions, a list of pointerDown, pointerMove, pause and pointerUp items",
-    "type_text": "type_text takes text and an optional clear boolean",
-    "key": "key takes name (home, volumeup, volumedown) or an Android-style key_code",
-    "global_action": "global_action takes name: home, back, app_switch, lock or unlock",
-    "launch_app": "launch_app takes bundleId",
-    "stop_app": "stop_app takes bundleId",
-    "deep_link": "deep_link takes url and an optional bundleId",
-    "clipboard_set": "clipboard_set takes text",
-    "location_set": "location_set takes latitude and longitude",
-    "timezone_set": "timezone_set takes timeZone",
-    "screenshot": "screenshot takes an optional scale, the number of image pixels per screen point",
-}
+USAGE = actions.USAGE
 SCREENSHOT_SCALE_MIN = 0.25
 # Input reuses an unlocked reading this fresh instead of asking again; keep-awake, when on, takes one
 # every 10 seconds. Input sent in that window after a lock lands on the lock screen.
@@ -87,7 +56,10 @@ def scale_screenshot(encoded, pixels_per_point, scale):
 class Controller:
     def __init__(self, device, wda, audit):
         self.device, self.wda, self.audit = device, wda, audit
-        self.lock = asyncio.Lock()
+        # WDA input and reads share one session and compound gestures poll it, so they run one at a
+        # time; USB device services and media each have their own lane and do not wait behind them.
+        self.lanes = {"ui": asyncio.Lock(), "device": asyncio.Lock(), "media": asyncio.Lock()}
+        self.lock = self.lanes["ui"]
         self.media = None
         self.native = None
         self.messages = None
@@ -105,24 +77,30 @@ class Controller:
             params = {}
         if not isinstance(params, dict):
             raise ValueError("params must be an object")
-        action = RPC_ACTIONS.get(action, action)
+        if isinstance(action, str):
+            action = RPC_ACTIONS.get(action, action)
         if self.keep_awake is not None:
             self.keep_awake.activity()
         request_id = uuid.uuid4().hex
-        async with (nullcontext() if action in {"sms_watch", "reconnect", "shutdown"} else self.lock):
-            self.audit.append("request", request_id=request_id, action=action,
-                              device=self.device.udid, params_sha256=digest(params))
-            try:
+        self.audit.append("request", request_id=request_id, action=action,
+                          device=self.device.udid, params_sha256=digest(params))
+        try:
+            # Checked before waiting for a lane, so a malformed call fails at once and never reaches the phone.
+            if str(params.get("displayId", 0)) != "0":
+                raise Unsupported("Only the primary iPhone display is supported")
+            p = actions.validate_params(action, params)
+            p.pop("displayId", None)
+            async with self._lane(action):
                 operation_timeout = None if action == "reconnect" else ACTION_TIMEOUT
                 if action == "proxy_connect":
                     from .wda import proxy_connect_request_timeout
                     # Fresh network identity validation can use two 15s queries
                     # before the separately bounded HTTP request begins.
-                    operation_timeout = proxy_connect_request_timeout(params.get("timeout", 30.0)) + 30.0
+                    operation_timeout = proxy_connect_request_timeout(p.get("timeout", 30.0)) + 30.0
                 limit = asyncio.timeout(operation_timeout)
                 try:
                     async with limit:
-                        result = json_safe(await self._dispatch(action, dict(params)))
+                        result = json_safe(await self._dispatch(action, p))
                 except TimeoutError as exc:
                     if not limit.expired():
                         raise
@@ -132,18 +110,29 @@ class Controller:
                     key = exc.args[0] if exc.args else None
                     if action == "reconnect" or not isinstance(key, str) or key in params:
                         raise  # Not a parameter the caller left out.
-                    usage = USAGE.get(action, f"see the action table in the README for {action}")
-                    raise ValueError(f"Missing parameter {key!r}: {usage}.") from exc
-            except BaseException as exc:
-                self.audit.append("result", request_id=request_id, status="error",
-                                  error_type=type(exc).__name__, error_sha256=digest(str(exc)))
-                raise
-            self.audit.append("result", request_id=request_id, status="ok", result_sha256=digest(result))
-            return result
+                    raise actions.missing_parameter(action, key) from exc
+        except BaseException as exc:
+            self.audit.append("result", request_id=request_id, status="error",
+                              error_type=type(exc).__name__, error_sha256=digest(str(exc)))
+            raise
+        self.audit.append("result", request_id=request_id, status="ok", result_sha256=digest(result))
+        return result
+
+    def _lane(self, action):
+        lane = self.lanes.get(actions.lane_of(action))
+        return nullcontext() if lane is None else lane
+
+    def _native_input(self):
+        """Whether native input can run; without an owned media lease tap and swipe go through WDA."""
+        native_input = getattr(self.native, "input", None)
+        return native_input is None or bool(getattr(native_input, "available", False))
+
+    def _native_routed(self, action):
+        if not self.native or action not in {"tap", "swipe", "screenshot"}:
+            return False
+        return action == "screenshot" or self._native_input()
 
     async def _dispatch(self, action, p):
-        if str(p.get("displayId", 0)) != "0":
-            raise Unsupported("Only the primary iPhone display is supported")
         if action == "version":
             return __version__
         if action == "shutdown":
@@ -159,46 +148,43 @@ class Controller:
             if set(p) - {"reason"} or ("reason" in p and not isinstance(p["reason"], str)):
                 raise ValueError("Reconnect accepts only an optional reason string")
             return await self.reconnect_handler()
-        if self.connection_status and self.connection_status.get("status") != "ready" and action not in {"version", "capabilities"}:
+        status = (self.connection_status or {}).get("status", "ready")
+        if status != "ready" and action not in {"version", "capabilities"}:
+            if status == "recovering":
+                raise SessionStale("The device session failed while this call waited; it was not sent")
             raise ConnectionUnavailable("Device connection is unavailable; call reconnect")
-        gesture = action == "global_action" and p.get("name") not in ("lock", "unlock")  # home, back, app switcher
-        if (action in INPUT_ACTIONS or gesture) and await self.wda.locked(max_age=LOCK_READING_MAX_AGE):
+        # global_action lock and unlock are not input; home, back and the app switcher are.
+        if actions.is_input(action, p) and await self.wda.locked(max_age=LOCK_READING_MAX_AGE):
             raise PhoneLocked("The iPhone is locked, so input would land on the lock screen. Unlock it with Face ID "
                               "or its passcode, then retry. screenshot and state still work while it is locked.")
         if action == "screen_geometry":
             width, height = await self.wda._screen_size()
             return {"width": width, "height": height}
         if action == "tap_element":
-            return await self.wda.click_element(p["identifier"], expected_value=p.get("expectedValue"),
-                                                scroll_to_visible=p.get("scrollToVisible", True))
+            return await self._tap_element(p)
+        if action == "state" and p.pop("compact", False):
+            return compact_state(await self.wda.dispatch("state", p))
         if action in {"a11y_tree", "phone_state"}:
             state = await self.wda.state()
             if action not in state:
                 raise RuntimeError(f"WDA state did not include {action}")
             return state[action]
         if action == "touch_actions":
-            actions = p.get("actions")
-            if not isinstance(actions, list) or not actions or len(actions) > 4096:
+            if not p["actions"] or len(p["actions"]) > 4096:
                 raise ValueError("Provide 1–4096 touch actions")
-            return await self.wda.call("POST", "/mobilerun/actions?scale=1", actions)
+            return await self.wda.call("POST", "/mobilerun/actions?scale=1", p["actions"])
         if action == "capabilities":
             if self.connection_status and self.connection_status.get("status") != "ready":
                 return {"device": self.device.udid, "transport": self.transport,
                         "implemented": ["capabilities", "reconnect", "version"] + (["shutdown"] if self.stop_requested else []),
                         "connection": dict(self.connection_status), "wdaStatus": None,
                         "keepAwake": self.keep_awake.status if self.keep_awake else {"active": False}}
-            implemented = set(RPC_ACTIONS.values()) - {"reset", "app_reset", "sms_send", "sms_sendstatus", "sms_get", "sms_list", "sms_subscriptions", "proxy_connect", "proxy_disconnect", "proxy_stats"}
-            implemented |= {"info", "a11y_tree", "phone_state", "screen_geometry", "touch_actions", "long_press", "files_read", "files_write", "tap_element"}
-            if self.media is None:
-                implemented = {a for a in implemented if not a.startswith("webrtc_")}
-            else:
-                implemented |= {"stream_video_start", "stream_video_list", "stream_video_get", "stream_video_stop", "stream_video_keyframe",
-                                "stream_audio_start", "stream_audio_list", "stream_audio_get", "stream_audio_stop",
-                                "stream_broadcast_start", "stream_broadcast_status", "stream_broadcast_stop",
-                                "recording_start", "recording_status", "recording_stop", "webrtc_close"}
+            implemented = actions.base_implemented()
+            if self.media is not None:
+                implemented |= actions.requiring("media")
             unavailable = {"app_reset": "iOS backend has no app-data-reset service", "sms_send": "iOS backend is read-only"}
             if self.messages:
-                implemented |= {"sms_get", "sms_list", "sms_refresh", "sms_watch", "sms_subscriptions"}
+                implemented |= actions.requiring("messages")
             else:
                 unavailable["sms"] = "Enable a Messages backup source"
             if self.allow_erase:
@@ -208,9 +194,9 @@ class Controller:
             native_report = None
             if self.native:
                 native_report = self.native.capability_report()
-                implemented.add("native_geometry")
                 for action in {"tap", "swipe", "screenshot"}:
-                    if action in native_report["unavailable"]:
+                    # Without native input, tap and swipe go through WDA, which has them.
+                    if self._native_routed(action) and action in native_report["unavailable"]:
                         implemented.discard(action)
                         unavailable[action] = native_report["unavailable"][action]
             if self.stop_requested is not None:
@@ -237,24 +223,21 @@ class Controller:
                     "unavailable": unavailable,
                     **({"native": native_report} if native_report is not None else {}),
                     "wdaStatus": await self.wda.call("GET", "/status")}
-        if action == "screenshot" and p.get("scale") is not None:
+        if action == "screenshot" and "scale" in p:
             return await self._screenshot(p.pop("scale"), p)
-        if self.native and action in {"tap", "swipe", "screenshot"}:
+        if self._native_routed(action):
             return await self.native.dispatch(action, p)
-        if action == "native_geometry" and self.native:
-            self.native.set_geometry(p["width"], p["height"])
-            return {"width": p["width"], "height": p["height"]}
         if action in ("info", "packages", "time", "timezone_get"):
             return await getattr(self.device, action)()
         if action == "timezone_set":
-            return await self.device.timezone_set(p.get("timeZone", p.get("timezone")))
+            return await self.device.timezone_set(p["timeZone"])
         if action == "install":
             if "path" in p:
                 return await self.device.install(p["path"])
             import tempfile
             from pathlib import Path
-            urls = p.get("urls", [])
-            if not isinstance(urls, list) or not urls or len(urls) > 10:
+            urls = p["urls"]
+            if not urls or len(urls) > 10 or not all(isinstance(url, str) for url in urls):
                 raise ValueError("Provide path or 1–10 IPA urls")
             for url in urls:
                 data = await self._download(url, 256 * 1024 * 1024)
@@ -264,7 +247,7 @@ class Controller:
                     await self.device.install(str(path))
             return {"installed": len(urls)}
         if action == "uninstall":
-            return await self.device.uninstall(p.get("bundleId", p.get("package", p.get("packageName"))))
+            return await self.device.uninstall(p["bundleId"])
         if action.startswith("files_"):
             path, bundle = p["path"], p.get("bundleId")
             if action == "files_fetch":
@@ -287,7 +270,9 @@ class Controller:
                 return await self.device.files_write(path, data, bundle)
             if action in ("files_list", "files_delete"):
                 return await getattr(self.device, action)(path, bundle)
-        if action.startswith(("stream_", "recording_", "webrtc_")) and self.media:
+        if actions.lane_of(action) == "media":
+            if self.media is None:
+                raise Unsupported("Screen streaming and recording are not attached to this controller")
             return await self.media.dispatch(action, p)
         if action.startswith("sms_"):
             if self.messages and action in {"sms_get", "sms_list", "sms_subscriptions", "sms_refresh", "sms_watch"}:
@@ -299,9 +284,7 @@ class Controller:
             return await self.device.erase()
         if action in ("reset", "app_reset"):
             raise Unsupported("Data reset requires a separately authorized erase or app reinstall")
-        if action == "type_text" and "base64_text" in p:
-            p["text"] = base64.b64decode(p["base64_text"], validate=True).decode("utf-8")
-        if action == "global_action" and p.get("name") == "unlock":
+        if action == "global_action" and p["name"] == "unlock":
             try:
                 return await self.wda.dispatch(action, p)
             except WDAError:
@@ -310,6 +293,22 @@ class Controller:
                                       "with Face ID or its passcode.") from None
                 return None  # Unlocked, which is what was asked; WDA stopped waiting just before Face ID finished.
         return await self.wda.dispatch(action, p)
+
+    async def _tap_element(self, p):
+        if "identifier" in p and "label" not in p and "ref" not in p:
+            return await self.wda.click_element(p["identifier"], expected_value=p.get("expectedValue"),
+                                                scroll_to_visible=p.get("scrollToVisible", True))
+        if "expectedValue" in p or "scrollToVisible" in p:
+            raise ValueError("expectedValue and scrollToVisible apply only to tap_element by identifier")
+        state = compact_state(await self.wda.state())
+        element = resolve_element(state["elements"], ref=p.get("ref"), label=p.get("label"),
+                                  identifier=p.get("identifier") if "ref" not in p and "label" not in p else None,
+                                  nth=p.get("nth"))
+        if element.get("enabled") is False:
+            raise ValueError(f"Element {element['ref']} ({element.get('label', element['role'])}) is disabled")
+        x, y = element["tap"]
+        await self.wda.tap(x, y)
+        return {"tapped": element}
 
     async def _screenshot(self, scale, p):
         if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not scale >= SCREENSHOT_SCALE_MIN:
@@ -377,13 +376,52 @@ class Controller:
             raise BaseExceptionGroup("Controller cleanup failed", errors)
 
 
+class ReconnectGate:
+    """Many calls at once, or one session replacement alone; a waiting replacement goes first."""
+
+    def __init__(self):
+        self._condition = asyncio.Condition()
+        self._calls = 0
+        self._replacing = False
+        self._waiting = 0
+
+    @asynccontextmanager
+    async def call(self):
+        async with self._condition:
+            await self._condition.wait_for(lambda: not self._replacing and not self._waiting)
+            self._calls += 1
+        try:
+            yield
+        finally:
+            async with self._condition:
+                self._calls -= 1
+                self._condition.notify_all()
+
+    @asynccontextmanager
+    async def replacement(self):
+        async with self._condition:
+            self._waiting += 1
+            try:
+                await self._condition.wait_for(lambda: not self._replacing and not self._calls)
+            finally:
+                self._waiting -= 1
+                self._condition.notify_all()  # A cancelled wait must not hold back the calls behind it.
+            self._replacing = True
+        try:
+            yield
+        finally:
+            async with self._condition:
+                self._replacing = False
+                self._condition.notify_all()
+
+
 class ControllerHost:
     """Keep one audited host endpoint while replacing owned device sessions."""
 
     def __init__(self, controller, reconnect, close, recoverable):
         self.controller = controller
         self._reconnect_session, self._close_sessions, self._recoverable = reconnect, close, recoverable
-        self._lock = asyncio.Lock()
+        self._gate = ReconnectGate()
         self._recovery_task = None
         self._active_tasks = set()
         self._closing = False
@@ -425,6 +463,9 @@ class ControllerHost:
         except asyncio.CancelledError:
             return
         except BaseException as exc:
+            status = self.controller.connection_status
+            if status and status.get("status") == "recovering":  # Refused before it began.
+                self.controller.connection_status = {**status, "status": "disconnected"}
             self.audit.append("connection_recovery", device=self.device.udid, status="error",
                               error_type=type(exc).__name__, error_sha256=digest(str(exc)))
 
@@ -436,36 +477,57 @@ class ControllerHost:
         return [task for task in tasks if task is not asyncio.current_task()]
 
     async def execute(self, action, params=None):
-        action = RPC_ACTIONS.get(action, action)
+        if isinstance(action, str):
+            action = RPC_ACTIONS.get(action, action)
         if action == "shutdown":
             target = self.controller
             result = await target.execute(action, params)
             self._closing = True
             self._cancel_tasks()
             return result
-        async with (nullcontext() if action == "sms_watch" else self._lock):
-            task = asyncio.current_task()
-            self._active_tasks.add(task)
-            try:
-                status = self.controller.connection_status
-                # sms_watch runs outside the host lock, and two reconnects at once would leave one
-                # new session that nothing closes.
-                if (action not in {"reconnect", "version", "sms_watch"} and status
-                        and status.get("status") == "disconnected"):
-                    # The last recovery failed; each call tries again instead of asking the caller to.
-                    # A failure here is this call's error and starts no second recovery behind it.
-                    await self.controller.execute("reconnect", {"reason": "previous_recovery_failed"})
-                try:
+        if action == "sms_watch":
+            # A long wait on the local Messages backup: it never holds back a reconnect, and two
+            # reconnects at once would leave one new session that nothing closes.
+            return await self.controller.execute(action, params)
+        task = asyncio.current_task()
+        self._active_tasks.add(task)
+        try:
+            if action == "reconnect":
+                async with self._gate.replacement():
                     return await self.controller.execute(action, params)
-                except Exception as exc:
-                    # Controller.execute has already committed the failed action's receipt.
-                    # Recovery creates a new session; it never repeats that API action.
-                    if (action != "reconnect" and not self._closing and self._recoverable(exc)
-                            and (self._recovery_task is None or self._recovery_task.done())):
-                        self._recovery_task = asyncio.create_task(self._automatic_reconnect(), name="iphone-agent-reconnect")
-                    raise
-            finally:
-                self._active_tasks.discard(task)
+            for attempt in range(2):
+                recovery = self._recovery_task
+                if recovery is not None and recovery is not task and not recovery.done():
+                    # Calls behind a failed session wait for its replacement instead of timing out against it.
+                    await asyncio.wait({recovery})
+                status = self.controller.connection_status
+                if action != "version" and status and status.get("status") == "disconnected":
+                    async with self._gate.replacement():
+                        # The last recovery failed; each call tries again instead of asking the caller to.
+                        # A failure here is this call's error and starts no second recovery behind it.
+                        if self.controller.connection_status.get("status") == "disconnected":
+                            await self.controller.execute("reconnect", {"reason": "previous_recovery_failed"})
+                async with self._gate.call():
+                    controller = self.controller
+                    try:
+                        return await controller.execute(action, params)
+                    except SessionStale:
+                        if attempt:
+                            raise
+                        continue  # Never sent; run it on the replacement session.
+                    except Exception as exc:
+                        # Controller.execute has already committed the failed action's receipt.
+                        # Recovery creates a new session; it never repeats that API action.
+                        if (not self._closing and self._recoverable(exc)
+                                and (self._recovery_task is None or self._recovery_task.done())):
+                            if controller.connection_status:
+                                # Calls queued on its lanes see this and wait for the new session.
+                                controller.connection_status = {**controller.connection_status, "status": "recovering"}
+                            self._recovery_task = asyncio.create_task(self._automatic_reconnect(),
+                                                                      name="iphone-agent-reconnect")
+                        raise
+        finally:
+            self._active_tasks.discard(task)
 
     async def close(self):
         self._closing = True

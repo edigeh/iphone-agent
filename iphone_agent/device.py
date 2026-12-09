@@ -22,6 +22,9 @@ from pymobiledevice3.usbmux import list_devices
 
 from .audit import json_safe
 
+LOCKDOWN_SUMMARY_TIMEOUT = 5.0
+COREDEVICE_LIST_TIMEOUT = 10.0
+
 
 class DeviceServices:
     """Operations for one explicitly selected, paired USB iPhone."""
@@ -42,6 +45,99 @@ class DeviceServices:
             for device in devices
             if device.connection_type == "USB"
         ]
+
+    @staticmethod
+    async def describe_all(*, coredevice: bool = True) -> list[dict[str, Any]]:
+        """``discover`` plus what each phone tells an unpaired host, and paired CoreDevice phones.
+
+        Every entry keeps ``udid`` and ``connection_type``. ``name``, ``model``, ``ios_version``,
+        ``paired`` and ``developer_mode`` are None when the phone does not say.
+        """
+        entries = []
+        for item in await DeviceServices.discover():
+            entries.append({**item, **await DeviceServices._lockdown_summary(item["udid"])})
+        if coredevice:
+            seen = {entry["udid"]: entry for entry in entries}
+            for paired in await DeviceServices._coredevice_paired():
+                known = seen.get(paired["udid"])
+                if known is None:
+                    entries.append(paired)
+                    continue
+                known["coredevice"] = True
+                for key, value in paired.items():
+                    if key != "source" and known.get(key) is None:
+                        known[key] = value
+        return entries
+
+    @staticmethod
+    async def _lockdown_summary(udid: str) -> dict[str, Any]:
+        summary: dict[str, Any] = {"name": None, "model": None, "ios_version": None,
+                                   "paired": None, "developer_mode": None}
+        lockdown = None
+        try:
+            async with asyncio.timeout(LOCKDOWN_SUMMARY_TIMEOUT):
+                lockdown = await create_using_usbmux(serial=udid, connection_type="USB", autopair=False,
+                                                     label="Local iPhone Controller")
+                summary["paired"] = bool(lockdown.paired)
+                values = await lockdown.get_value()
+                if isinstance(values, dict):
+                    summary.update(name=values.get("DeviceName"), model=values.get("ProductType"),
+                                   ios_version=values.get("ProductVersion"))
+                if lockdown.paired:
+                    summary["developer_mode"] = bool(await lockdown.get_developer_mode_status())
+        except Exception as exc:
+            summary["error"] = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        finally:
+            if lockdown is not None:
+                try:
+                    await lockdown.close()
+                except Exception:
+                    pass
+        return json_safe(summary)
+
+    @staticmethod
+    async def _coredevice_paired() -> list[dict[str, Any]]:
+        """Phones paired with this Mac through CoreDevice, wired or on the network; [] if unreadable."""
+        try:
+            from .network import _coredevice_query_once
+            data = await _coredevice_query_once("", COREDEVICE_LIST_TIMEOUT, "devices")
+        except Exception:
+            return []
+        result = data.get("result")
+        devices = result.get("devices") if isinstance(result, dict) else None
+        entries = []
+        for device in devices if isinstance(devices, list) else []:
+            if not isinstance(device, dict):
+                continue
+            hardware = device.get("hardwareProperties") if isinstance(device.get("hardwareProperties"), dict) else {}
+            properties = device.get("deviceProperties") if isinstance(device.get("deviceProperties"), dict) else {}
+            connection = (device.get("connectionProperties")
+                          if isinstance(device.get("connectionProperties"), dict) else {})
+            udid = hardware.get("udid")
+            if not isinstance(udid, str) or not udid or connection.get("pairingState") != "paired":
+                continue
+            if hardware.get("platform") not in (None, "iOS"):
+                continue
+            mode = properties.get("developerModeStatus")
+            entries.append(json_safe({
+                "udid": udid,
+                "connection_type": "USB" if connection.get("transportType") == "wired" else "Network",
+                "source": "coredevice",
+                "name": properties.get("name"),
+                "model": hardware.get("productType"),
+                "ios_version": properties.get("osVersionNumber"),
+                "paired": True,
+                "developer_mode": None if mode is None else mode == "enabled",
+                "tunnel_state": connection.get("tunnelState"),
+            }))
+        return entries
+
+    async def developer_mode(self) -> bool:
+        """Whether Developer Mode is on, from the AMFI lockdown domain."""
+        try:
+            return bool(await (await self._client()).get_developer_mode_status())
+        except Exception as exc:
+            await self._fail("read Developer Mode status", exc)
 
     async def usb_present(self) -> bool:
         """Report current USB presence without pairing or starting a service."""

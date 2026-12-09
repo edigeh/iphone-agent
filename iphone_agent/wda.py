@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import aiohttp
 
+from .actions import ACTIONS, unknown_action, validate_params
 from .axtree import home_icons, visible, walk
 
 _log = logging.getLogger(__name__)
@@ -30,6 +31,9 @@ LOCK_USAGE = 0x30
 LOCK_SECONDS = 0.05
 LOCK_WAIT = 5.0
 LOCK_POLL_INTERVAL = 0.3
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# Settings that make /screenshot return PNG; the fork defaults to HEIC (quality 3).
+SCREENSHOT_SETTINGS = {"settings": {"screenshotQuality": 0}}
 
 
 def proxy_connect_request_timeout(timeout: float) -> float:
@@ -60,6 +64,9 @@ class WDAClient:
         self._session_lock = asyncio.Lock()
         self._unlocked_at: float | None = None
         self._lock_requests = 0
+        # Screenshot settings belong to a WDA session: the session they were applied to, if any.
+        self._screenshot_settings_session: str | None = None
+        self._screen_cache: tuple[float, float] | None = None
         # Called with the ended session's id each time another client or a runner restart replaces it.
         self.on_session_replaced: Callable[[str], None] | None = None
 
@@ -154,13 +161,37 @@ class WDAClient:
     async def state(self) -> Any:
         return await self.call("GET", "/mobilerun/state?scale=1")
 
-    async def screenshot(self) -> str:
-        # The fork defaults to HEIC (quality 3). MCP images and the fallback
-        # decoder need a deterministic format, configured on our own session.
-        await self._session_call("POST", "/appium/settings", {"settings": {"screenshotQuality": 0}})
+    async def _apply_screenshot_settings(self) -> None:
+        await self._session_call("POST", "/appium/settings", SCREENSHOT_SETTINGS)
+        self._screenshot_settings_session = self._session_id
+
+    async def _take_screenshot(self) -> tuple[str, bool]:
         value = await self.call("GET", "/screenshot")
         if not isinstance(value, str):
             raise WDAError("GET", "/screenshot", 200, "invalid_response", "expected base64 string")
+        try:
+            is_png = base64.b64decode(value[:12], validate=True).startswith(PNG_MAGIC)
+        except (ValueError, TypeError):
+            is_png = False
+        return value, is_png
+
+    async def screenshot(self) -> str:
+        """A base64 PNG of the screen.
+
+        MCP images and the scaling decoder need PNG. The format setting is applied once per WDA
+        session; an image that is not PNG (the session was replaced, or the runner forgot the
+        setting) applies it again and takes one more screenshot.
+        """
+        if self._session_id is None or self._screenshot_settings_session != self._session_id:
+            await self._apply_screenshot_settings()
+        value, is_png = await self._take_screenshot()
+        if is_png:
+            return value
+        await self._apply_screenshot_settings()
+        value, is_png = await self._take_screenshot()
+        if not is_png:
+            raise WDAError("GET", "/screenshot", 200, "invalid_response",
+                           "screenshot is not a PNG even after setting screenshotQuality 0")
         return value
 
     async def tap(self, x: float, y: float) -> Any:
@@ -245,18 +276,45 @@ class WDAClient:
     async def type_text(self, text: str) -> Any:
         return await self._session_call("POST", "/wda/keys", {"value": [text]})
 
-    async def _screen_size(self) -> tuple[float, float]:
-        # UIScreen in a UI-test runner can describe a 320x480 compatibility
-        # window. The foreground AX root is in the same point space as input.
-        state = await self.state()
+    @staticmethod
+    def _root_size(state: Any) -> tuple[float, float] | None:
         tree = state.get("a11y_tree") if isinstance(state, dict) else None
         bounds = tree.get("boundsInScreen") if isinstance(tree, dict) else None
-        if not isinstance(state, dict) or state.get("truncated") or not isinstance(bounds, dict) or not {"left", "top", "right", "bottom"} <= bounds.keys():
-            raise WDAError("GET", "/mobilerun/state", 200, "geometry_unavailable", "A complete foreground accessibility snapshot is required")
-        width = float(bounds["right"]) - float(bounds["left"])
-        height = float(bounds["bottom"]) - float(bounds["top"])
-        if width <= 0 or height <= 0:
+        try:
+            values = [bounds[key] for key in ("left", "top", "right", "bottom")]  # type: ignore[index]
+            if any(isinstance(value, bool) for value in values):
+                return None
+            left, top, right, bottom = (float(value) for value in values)
+        except (KeyError, TypeError, ValueError):
+            return None
+        width, height = right - left, bottom - top
+        if not all(math.isfinite(size) and size > 0 for size in (width, height)):
+            return None
+        return width, height
+
+    async def _screen_size(self) -> tuple[float, float]:
+        # UIScreen in a UI-test runner can describe a 320x480 compatibility
+        # window. The foreground AX root is in the same point space as input,
+        # and a truncated snapshot still carries the root's frame first.
+        state = await self.state()
+        size = self._root_size(state)
+        if size is not None:
+            self._screen_cache = size
+            return size
+        if not isinstance(state, dict) or not state.get("truncated"):
             raise WDAError("GET", "/mobilerun/state", 200, "geometry_unavailable", "Invalid foreground screen bounds")
+        # Only a truncated snapshot may lack the root frame; the last good size or WDA's screen stands in.
+        if self._screen_cache is not None:
+            return self._screen_cache
+        value = await self.call("GET", "/wda/screen")
+        screen = value.get("screenSize") if isinstance(value, dict) else None
+        try:
+            width, height = float(screen["width"]), float(screen["height"])  # type: ignore[index]
+        except (KeyError, TypeError, ValueError):
+            width = height = float("nan")
+        if not all(math.isfinite(size) and size > 0 for size in (width, height)):
+            raise WDAError("GET", "/wda/screen", 200, "geometry_unavailable",
+                           "Neither the foreground accessibility snapshot nor /wda/screen gave the screen size")
         return width, height
 
     async def back(self) -> Any:
@@ -356,39 +414,54 @@ class WDAClient:
         return {"point": (x, y), "viewport": viewport, "gap": (band_top, band_bottom)}
 
     async def home(self) -> Any:
-        async with asyncio.timeout(self.timeout):
-            target = self._app_switcher_home_target(await self.state())
-            if target is None:
-                # The Home button, not WDA's homescreen route: that one only activates SpringBoard,
-                # which is already frontmost under Spotlight, Control Center and the App Library.
-                return await self._session_call("POST", "/wda/pressButton", {"name": "home"})
-            while True:
-                await asyncio.sleep(0.1)
-                current = self._app_switcher_home_target(await self.state())
-                if current is None:
-                    raise WDAError("GET", "/mobilerun/state", 200, "home_target_unavailable",
-                                   "Foreground changed before app-switcher dismissal")
-                if current == target:
-                    break
-                target = current
-            result = await self.tap(*current["point"])
-            previous = None
-            while True:
-                state = await self.state()
-                icons = home_icons(state)
-                if icons is not None and any(
-                    node.get("resourceId") == "AppSwitcherContentView" or node.get("className") in _HOME_MODAL_CLASSES
-                    for node, _ in walk(state["a11y_tree"])
-                ):
-                    icons = None
-                if icons is not None and icons == previous:
-                    return result
-                previous = icons
-                await asyncio.sleep(0.1)
+        limit = asyncio.timeout(self.timeout)
+        try:
+            async with limit:
+                return await self._home()
+        except TimeoutError as exc:
+            if not limit.expired():
+                raise
+            raise TimeoutError(f"home did not settle within {self.timeout:.0f}s; read state to see where the "
+                               "phone is, then retry") from exc
+
+    async def _home(self) -> Any:
+        target = self._app_switcher_home_target(await self.state())
+        if target is None:
+            # The Home button, not WDA's homescreen route: that one only activates SpringBoard,
+            # which is already frontmost under Spotlight, Control Center and the App Library.
+            return await self._session_call("POST", "/wda/pressButton", {"name": "home"})
+        while True:
+            await asyncio.sleep(0.1)
+            current = self._app_switcher_home_target(await self.state())
+            if current is None:
+                raise WDAError("GET", "/mobilerun/state", 200, "home_target_unavailable",
+                               "Foreground changed before app-switcher dismissal")
+            if current == target:
+                break
+            target = current
+        result = await self.tap(*current["point"])
+        previous = None
+        while True:
+            state = await self.state()
+            icons = home_icons(state)
+            if icons is not None and any(
+                node.get("resourceId") == "AppSwitcherContentView" or node.get("className") in _HOME_MODAL_CLASSES
+                for node, _ in walk(state["a11y_tree"])
+            ):
+                icons = None
+            if icons is not None and icons == previous:
+                return result
+            previous = icons
+            await asyncio.sleep(0.1)
 
     async def clear_text(self, element_id: str | None = None) -> Any:
         if element_id is None:
-            active = await self._session_call("GET", "/element/active")
+            try:
+                active = await self._session_call("GET", "/element/active")
+            except WDAError as exc:
+                if exc.code.replace("_", " ") != "no such element":
+                    raise
+                raise ValueError("No focused field; tap the field first, then retry") from exc
             if not isinstance(active, dict):
                 raise WDAError("GET", "/element/active", 200, "invalid_response", "missing active element")
             element_id = active.get("element-6066-11e4-a52e-4f735466cecf") or active.get("ELEMENT")
@@ -433,6 +506,8 @@ class WDAClient:
                 return await self.type_text("\n" if name == 66 else "\b")
             else:
                 raise ValueError(f"unsupported iOS keyboard key_code: {name}")
+        if name == "home":
+            return await self.global_action("home")  # Dismisses the app switcher like the home gesture.
         return await self._session_call("POST", "/wda/pressButton", {"name": name})
 
     async def global_action(self, name: str | int) -> Any:
@@ -517,63 +592,57 @@ class WDAClient:
         return await self.call("GET", "/mobilerun/socks5/stats")
 
     async def dispatch(self, action: str, params: dict[str, Any]) -> Any:
-        """Dispatch the controller's named WDA actions with explicit parameters."""
-        p = dict(params)
+        """Dispatch the controller's named WDA actions; parameters are checked and renamed by the action table."""
+        if action not in self._HANDLED:
+            if action in ACTIONS:
+                raise ValueError(f"{action} is not a WebDriverAgent action")
+            raise unknown_action(action)
+        p = validate_params(action, params)
         p.pop("displayId", None)
         if action == "tap":
             return await self.tap(p["x"], p["y"])
         if action == "swipe":
-            if "startX" in p:
-                duration_ms = round(float(p.get("duration", 0.3)) * 1000)
-                return await self.swipe(p["startX"], p["startY"], p["endX"], p["endY"], duration_ms)
-            return await self.swipe(p["x1"], p["y1"], p["x2"], p["y2"], p.get("durationMs", p.get("duration_ms", 300)))
+            return await self.swipe(p["x1"], p["y1"], p["x2"], p["y2"], p.get("durationMs", 300))
         if action == "long_press":
-            return await self.long_press(p["x"], p["y"], p.get("durationMs", p.get("duration_ms", 1000)))
+            return await self.long_press(p["x"], p["y"], p.get("durationMs", 1000))
         if action == "type_text":
-            text = p.get("text")
-            if text is None:
-                text = base64.b64decode(p["base64_text"], validate=True).decode("utf-8")
             if p.get("clear"):
                 await self.clear_text()
-            return await self.type_text(text)
+            return await self.type_text(p["text"])
         if action == "clear_text":
-            return await self.clear_text(p.get("elementId", p.get("element_id")))
+            return await self.clear_text(p.get("elementId"))
         if action == "key":
-            name = p.get("key_code", p.get("name", p.get("key")))
+            name = p["key_code"] if "key_code" in p else p["name"]
             return await self.key(name, meta_state=p.get("metaState", 0))
         if action == "global_action":
-            return await self.global_action(p.get("name", p.get("action")))
+            return await self.global_action(p["name"])
         if action in {"launch_app", "stop_app"}:
-            return await getattr(self, action)(p.get("bundleId", p.get("bundle_id", p.get("package", p.get("packageName")))))
+            return await getattr(self, action)(p["bundleId"])
         if action == "deep_link":
-            if p.get("action"):
-                raise ValueError("iOS deep links do not support Android intent actions")
-            return await self.deep_link(p.get("deepLink", p.get("url")),
-                                        p.get("package", p.get("bundleId", p.get("bundle_id"))))
+            return await self.deep_link(p["url"], p.get("bundleId"))
         if action == "clipboard_get":
             return await self.clipboard_get(p.get("contentType", "plaintext"))
         if action == "clipboard_set":
             if "text_base64" in p:
                 return await self.clipboard_set_base64(p["text_base64"], p.get("contentType", "plaintext"))
-            return await self.clipboard_set(p.get("content", p.get("text")), p.get("contentType", "plaintext"))
+            return await self.clipboard_set(p["text"], p.get("contentType", "plaintext"))
         if action == "location_set":
             return await self.location_set(p["latitude"], p["longitude"])
         if action == "proxy_connect":
             return await self.proxy_connect(p["uri"], p.get("timeout", 30.0))
-        handlers = {
-            "state": self.state, "screenshot": self.screenshot,
-            "tap": self.tap, "swipe": self.swipe, "long_press": self.long_press,
-            "type_text": self.type_text, "clear_text": self.clear_text,
-            "key": self.key, "global_action": self.global_action,
-            "launch_app": self.launch_app, "stop_app": self.stop_app, "deep_link": self.deep_link,
-            "clipboard_get": self.clipboard_get, "clipboard_set": self.clipboard_set,
-            "location_get": self.location_get, "location_set": self.location_set,
-            "location_reset": self.location_reset,
-            "proxy_connect": self.proxy_connect, "proxy_disconnect": self.proxy_disconnect,
-            "proxy_stats": self.proxy_stats,
-        }
-        try:
-            handler = handlers[action]
-        except KeyError as exc:
-            raise ValueError(f"unsupported WDA action: {action}") from exc
-        return await handler()
+        if action == "touch_actions":
+            return await self.call("POST", "/mobilerun/actions?scale=1", p["actions"])
+        if action == "screen_geometry":
+            width, height = await self._screen_size()
+            return {"width": width, "height": height}
+        if action == "state":
+            return await self.state()
+        if action == "screenshot":
+            return await self.screenshot()
+        return await getattr(self, action)()
+
+    _HANDLED = frozenset({
+        "tap", "swipe", "long_press", "type_text", "clear_text", "key", "global_action", "launch_app", "stop_app",
+        "deep_link", "clipboard_get", "clipboard_set", "location_get", "location_set", "location_reset",
+        "proxy_connect", "proxy_disconnect", "proxy_stats", "touch_actions", "screen_geometry", "state", "screenshot",
+    })

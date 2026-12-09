@@ -44,7 +44,7 @@ uv run iphone-agent serve
 uv run iphone-agent call state
 uv run iphone-agent call tap '{"x":100,"y":200}'
 uv run iphone-agent call type_text '{"text":"Hello"}'
-uv run iphone-agent call global_action '{"action":2}'
+uv run iphone-agent call global_action '{"name":"home"}'
 ```
 
 An App Store Connect API key can provision the runner without an Xcode account
@@ -229,15 +229,17 @@ Configure an MCP client with an absolute path to the installed command:
 | Tool | Parameters | Use |
 |---|---|---|
 | `iphone_capabilities` | none | Connects if needed; reports the link, lock state, keep-awake and the action names available |
-| `iphone_state` | none | Accessibility tree of the foreground app, with element bounds in screen points |
+| `iphone_actions` | none | Phone-free action catalog: every action name `iphone_action` accepts, with its parameters |
+| `iphone_state` | optional `compact` (default `true`), `full` (default `false`) | Compact list of visible/labelled elements with refs (`e1`, `e2`...) and tap points, or raw accessibility tree with `full=true` |
 | `iphone_screenshot` | `scale` (default 1) | PNG in which one pixel is one screen point; `scale` 2 gives more detail, up to the screen's native pixels |
-| `iphone_tap` | `x`, `y`, optional `hold_ms` | Tap, or long press with `hold_ms` |
-| `iphone_swipe` | `x1`, `y1`, `x2`, `y2`, optional `duration_ms` | Drag between two points |
-| `iphone_type` | `text`, optional `clear` | Type into the focused field |
-| `iphone_press` | `button`: `home`, `back`, `app_switch`, `lock`, `unlock`, `volumeup`, `volumedown` | System buttons |
-| `iphone_open` | `bundle_id`, `url` or both | Launch an app or open a URL or deep link |
+| `iphone_tap` | `x`, `y`, optional `hold_ms`, `observe` (`none`/`summary`/`state`) | Tap, or long press with `hold_ms` |
+| `iphone_tap_element` | one of `ref`, `label`, or `identifier`; optional `nth` (0-based), `observe` | Tap an element by snapshot ref, visible label, or accessibility identifier |
+| `iphone_swipe` | `x1`, `y1`, `x2`, `y2`, optional `duration_ms` (>= 1), `observe` | Drag between two points |
+| `iphone_type` | `text`, optional `clear`, `observe` | Type into the focused field |
+| `iphone_press` | `button`: `home`, `back`, `app_switch`, `lock`, `unlock`, `volumeup`, `volumedown`, optional `observe` | System buttons |
+| `iphone_open` | `bundle_id`, `url` or both, optional `observe` | Launch an app or open a URL or deep link (`packages` lookup requires USB) |
 | `iphone_action` | `action`, `params` | Every other action in the table under API and actions |
-| `iphone_disconnect` | none | Closes the connection when the task is done: stops the runner and keep-awake and frees the phone; the next call connects again. Refused while a recording or stream runs |
+| `iphone_disconnect` | none | Closes the connection when the task is done (or cancels an in-flight connect): stops the runner and keep-awake and frees the phone; the next call connects again. Refused while a recording or stream runs |
 
 Coordinates are screen points everywhere. The MCP process uses the same
 transport, runner startup, control and journal implementation as HTTP. Add
@@ -383,19 +385,20 @@ device-wide. Setup builds and validates the pinned tunnel engine in its private
 source copy before building the signed runner. The first VPN configuration may
 require the owner's passcode on the phone.
 
-An experimental iOS 27+ adapter can be selected with `--native-rsd-host`,
-`--native-rsd-port`, `--native-width`, and `--native-height`. The caller supplies
-an already reachable RSD endpoint. This CLI mode routes tap, swipe and screenshot
-through the native adapter; WDA supplies the remaining actions. The adapter
+An experimental iOS 27+ adapter can be selected with `--native-rsd-host` and
+`--native-rsd-port`. The caller supplies
+an already reachable RSD endpoint. This CLI mode routes screenshot through the
+native adapter (and tap/swipe only when a verified owned media-stream lease is
+available; otherwise tap and swipe fall back to WDA). The adapter
 validates the phone's UDID, OS version and advertised services. Its remote
 accessibility protocol and orientation transforms are covered by host tests but
 have not been tested on an iOS 27 phone yet.
 
 Native HID currently refuses input without a verified, owned capture lease;
 the CLI does not supply one. Its targeted native capture-stop protocol remains
-unverified. Touch geometry must come from a fresh AX tree with a named interface
-orientation; supplied dimensions and `native_geometry` cannot override this
-check. `capabilities.native` reports these limits. Use the default WDA backend
+unverified. Touch geometry comes from the native AX tree with a named interface
+orientation (cached briefly and invalidated on orientation changes or errors).
+`capabilities.native` reports these limits. Use the default WDA backend
 for the verified iOS 26 control path.
 
 `--sms-backup-dir /private/path` enables read-only Messages snapshots.

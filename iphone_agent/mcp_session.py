@@ -25,7 +25,7 @@ import time
 import traceback
 from . import cli
 from .core import ConnectionUnavailable
-from .locks import HolderLock, PhoneLock
+from .locks import HolderLock, PhoneLock, idle_advice
 
 LOG_NAME = "mcp-session.log"
 LOCK_NAME = "mcp-session.lock"
@@ -59,12 +59,13 @@ def _report_failure():
 class SessionLock(HolderLock):
     """Allow one phone session per state directory, from connecting until all of it is closed."""
 
-    def __init__(self, home):
-        super().__init__(Path(home) / LOCK_NAME)
+    def __init__(self, home, *, idle_timeout=None):
+        details = {} if idle_timeout is None else {"idleTimeout": idle_timeout}
+        super().__init__(Path(home) / LOCK_NAME, **details)
 
     def _busy(self, holder):
-        return SessionBusy(f"Another iPhone session (pid {holder.get('pid')}) is using {self.path.parent}. "
-                           "Close that client session or retry the call after it ends.")
+        advice = idle_advice(holder.get("idleTimeout"), session="that client session")
+        return SessionBusy(f"Another iPhone session (pid {holder.get('pid')}) is using {self.path.parent}. {advice}")
 
     def _still_closing(self, holder, timeout):
         return SessionBusy(f"The previous iPhone session (pid {holder.get('pid')}) is still closing its "
@@ -72,6 +73,36 @@ class SessionLock(HolderLock):
 
     def _waiting(self, holder):
         _note(f"waiting for previous session pid={holder.get('pid')} to finish cleanup")
+
+
+async def _start_controller(lock, session_args, hold, **options):
+    """Take the state directory, then run the controller with what is left of --startup-timeout."""
+    timeout = session_args.startup_timeout
+    first_connect_timeout = None
+    if await lock.acquire(timeout if math.isfinite(timeout) and timeout > 0 else 0):
+        # The wait counts against --startup-timeout, which clients size their tool timeouts by.
+        first_connect_timeout = max(1.0, timeout - lock.waited_seconds)
+    connected = False
+
+    async def holding(host):
+        nonlocal connected
+        connected = True
+        return await hold(host)
+
+    try:
+        await cli.run_controller(session_args, hold=None if hold is None else holding,
+                                 first_connect_timeout=first_connect_timeout, **options)
+    except TimeoutError as exc:
+        if connected or first_connect_timeout is None:
+            raise
+        # The controller's own message names the whole --startup-timeout; part of it went to the wait.
+        holder = lock.waited_for or {}
+        raise TimeoutError(
+            f"Startup did not reach a ready connection: waited {lock.waited_seconds:.1f}s for pid "
+            f"{holder.get('pid', 'unknown')} to close; {first_connect_timeout:.1f}s left to connect "
+            f"(--startup-timeout {timeout:g}s). Retry the call.") from exc
+    finally:
+        lock.release()
 
 
 def _rotate_log(path):
@@ -239,7 +270,7 @@ def run_worker(args):
 
     sys.unraisablehook = drop_unsent_reply
     wire = socket.socket(fileno=os.dup(0))
-    lock = SessionLock(args.home)
+    lock = SessionLock(args.home, idle_timeout=getattr(args, "idle_timeout", None))
     cleanup_once = threading.Lock()
     _note("session started")
 
@@ -285,16 +316,7 @@ def run_worker(args):
                 _note(f"log check failed, trying again at the next one: {exc}")
 
     async def start(session_args, hold, **options):
-        timeout = session_args.startup_timeout
-        waiting_since = time.monotonic()
-        first_connect_timeout = None
-        if await lock.acquire(timeout if math.isfinite(timeout) and timeout > 0 else 0):
-            # The wait counts against --startup-timeout, which clients size their tool timeouts by.
-            first_connect_timeout = max(1.0, timeout - (time.monotonic() - waiting_since))
-        try:
-            await cli.run_controller(session_args, hold=hold, first_connect_timeout=first_connect_timeout, **options)
-        finally:
-            lock.release()
+        await _start_controller(lock, session_args, hold, **options)
 
     async def serve(host):
         try:

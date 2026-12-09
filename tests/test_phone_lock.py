@@ -167,3 +167,133 @@ def test_lock_file_that_is_a_link_is_not_followed(tmp_path, private_phone_locks)
     with pytest.raises(OSError):
         asyncio.run(lock.acquire(0.1))
     assert target.read_text() == "owner data"
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("http://0.0.0.0:9000", "http://127.0.0.1:9000"),
+    ("http://:::9000", "http://[::1]:9000"),
+    ("http://[::]:9000", "http://[::1]:9000"),
+    ("http://::1:9000", "http://[::1]:9000"),
+    ("http://fd81::5:9000", "http://[fd81::5]:9000"),
+    ("http://192.0.2.4:9000", "http://192.0.2.4:9000"),
+    ("http://localhost:9000", "http://localhost:9000"),
+])
+def test_shutdown_url_is_one_a_local_client_can_reach(url, expected):
+    assert locks.client_url(url) == expected
+
+
+async def test_shutdown_advice_quotes_a_home_with_spaces_and_a_wildcard_url(tmp_path):
+    home = tmp_path / "state dir"
+    serve = locks.PhoneLock(UDID, mode="serve", home=home, url="http://0.0.0.0:9000")
+    await serve.acquire(1)
+    with pytest.raises(locks.PhoneBusy) as caught:
+        await locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "b").acquire(1)
+    serve.release()
+    command = str(caught.value).split("`")[1]
+    import shlex
+    assert shlex.split(command) == ["iphone-agent", "--home", str(home), "call", "shutdown",
+                                    "--url", "http://127.0.0.1:9000"]
+    assert caught.value.active_holder
+
+
+async def test_mcp_holder_advice_names_iphone_disconnect(tmp_path):
+    mcp = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "a", idle_timeout=600)
+    await mcp.acquire(1)
+    with pytest.raises(locks.PhoneBusy, match="iphone_disconnect.*10 minutes"):
+        await locks.PhoneLock(UDID, mode="serve", home=tmp_path / "b").acquire(1)
+    mcp.release()
+
+
+async def test_waiting_for_a_closing_holder_is_measured_and_names_it(tmp_path):
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path)
+    await holder.acquire(5)
+    holder.mark_cleaning()
+    asyncio.get_running_loop().call_later(0.3, holder.release)
+    waiter = locks.PhoneLock(UDID, mode="serve", home=tmp_path / "b")
+    assert await waiter.acquire(5)
+    assert 0.2 < waiter.waited_seconds < 3
+    assert waiter.waited_for["pid"] == os.getpid() and waiter.waited_for["state"] == "cleaning"
+    waiter.release()
+    assert not await waiter.acquire(5)
+    assert waiter.waited_seconds == 0 and waiter.waited_for is None
+    waiter.release()
+
+
+async def test_contender_asks_for_a_handoff_and_gets_the_phone_when_the_holder_lets_go(tmp_path):
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "a")
+    await holder.acquire(1)
+    assert holder.handoff_requested() is None
+    contender = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "b")
+
+    async def holder_idle_watch():
+        while True:
+            request = holder._handoff_request()
+            if request is not None:
+                assert request["home"] == str(tmp_path / "b") and request["mode"] == "mcp"
+                holder.release()
+                return
+            await asyncio.sleep(0.05)
+
+    watch = asyncio.create_task(holder_idle_watch())
+    assert await contender.wait_for_phone(1, wait_seconds=5)
+    await watch
+    assert not contender.handoff_path.exists()  # The request is withdrawn once the phone is ours.
+    contender.release()
+
+
+async def test_holder_sees_a_live_contenders_request_and_ignores_a_dead_ones(tmp_path):
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "a")
+    await holder.acquire(1)
+    holder.handoff_path.write_text(json.dumps({"pid": os.getppid(), "mode": "serve", "home": "x"}))
+    assert holder.handoff_requested()["pid"] == os.getppid()
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    holder.handoff_path.write_text(json.dumps({"pid": dead.pid, "mode": "serve", "home": "x"}))
+    assert holder.handoff_requested() is None
+    assert not holder.handoff_path.exists()
+    holder.request_handoff()  # Its own request is never a request to itself.
+    assert holder.handoff_requested() is None
+    holder.withdraw_handoff()
+    holder.release()
+
+
+async def test_holder_that_does_not_hand_over_in_time_gives_a_clear_error(tmp_path):
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "a", idle_timeout=600)
+    await holder.acquire(1)
+    contender = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "b")
+    seen = []
+
+    async def look():
+        await asyncio.sleep(0.1)
+        seen.append(contender._handoff_request())
+
+    looking = asyncio.create_task(look())
+    with pytest.raises(locks.PhoneBusy, match=r"asked to hand the phone over and did not within 0\.3s"):
+        await contender.wait_for_phone(1, wait_seconds=0.3)
+    await looking
+    assert seen[0]["pid"] == os.getpid()
+    assert not contender.handoff_path.exists()
+    holder.release()
+
+
+async def test_no_wait_refuses_at_once_without_a_handoff_request(tmp_path):
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "a")
+    await holder.acquire(1)
+    contender = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "b")
+    with pytest.raises(locks.PhoneBusy, match="iphone_disconnect"):
+        await contender.wait_for_phone(1)
+    assert not contender.handoff_path.exists()
+    holder.release()
+
+
+def test_handoff_request_replaces_a_link_without_following_it(tmp_path, private_phone_locks):
+    target = tmp_path / "elsewhere"
+    target.write_text("owner data")
+    lock = locks.PhoneLock(UDID, mode="mcp", home=tmp_path)
+    lock.handoff_path.parent.mkdir(parents=True, exist_ok=True)
+    lock.handoff_path.symlink_to(target)
+    assert lock._handoff_request() is None
+    lock.request_handoff()
+    assert target.read_text() == "owner data"
+    assert json.loads(lock.handoff_path.read_text())["pid"] == os.getpid()
+    lock.withdraw_handoff()

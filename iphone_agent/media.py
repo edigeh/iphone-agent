@@ -35,6 +35,11 @@ _PTS_MASK = (1 << 62) - 1
 # WDA's nominal connected-stop path waits 5s, then up to 20s for its alert.
 # This bounds the client cleanup wait, not the remote iOS operation.
 BROADCAST_CLEANUP_TIMEOUT = 30.0
+# Clients call webrtc_keepalive (or send any data-channel message) at least this often.
+PEER_KEEPALIVE_INTERVAL = 30.0
+# A peer that is not "connected" and has had no keepalive, ICE call or data-channel
+# message for this long is closed. A connected peer is never reaped as idle.
+PEER_IDLE_TIMEOUT = 120.0
 _log = logging.getLogger(__name__)
 
 
@@ -228,6 +233,15 @@ class _Peer:
     stats_track: VideoStreamTrack
     sources: tuple[str, ...]
     touched: float
+
+
+def _accepts_activity(handler: Any) -> bool:
+    import inspect
+    try:
+        parameters = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "on_activity" or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
 @dataclass
@@ -556,10 +570,19 @@ class MediaManager:
                 raise
         peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         peer_id = uuid.uuid4().hex
+        def on_activity() -> None:
+            current = self._peers.get(peer_id)
+            if current is not None:
+                current.touched = time.monotonic()
+
         @peer.on("datachannel")
         def on_datachannel(channel: Any) -> None:
             if self.datachannel_handler is not None:
-                self.datachannel_handler(channel)
+                if _accepts_activity(self.datachannel_handler):
+                    self.datachannel_handler(channel, on_activity=on_activity)
+                else:
+                    channel.on("message", lambda _data: on_activity())
+                    self.datachannel_handler(channel)
 
         @peer.on("connectionstatechange")
         async def on_connectionstatechange() -> None:
@@ -590,7 +613,9 @@ class MediaManager:
             self._reaper_task = asyncio.create_task(self._reap_idle_peers(), name="webrtc-peer-reaper")
         return {"sessionId": peer_id, "peerId": peer_id, "type": peer.localDescription.type,
                 "sdp": peer.localDescription.sdp,
-                "videoSource": "wda-screenshot" if fallback else "wda-h264", "audio": audio_track is not None}
+                "videoSource": "wda-screenshot" if fallback else "wda-h264", "audio": audio_track is not None,
+                "keepaliveIntervalSeconds": PEER_KEEPALIVE_INTERVAL,
+                "idleTimeoutSeconds": PEER_IDLE_TIMEOUT}
 
     async def _ice(self, p: dict[str, Any]) -> dict[str, Any]:
         peer_id = self._peer_id(p)
@@ -664,12 +689,21 @@ class MediaManager:
             raise ExceptionGroup(f"Could not fully close WebRTC peer {peer_id}", errors)
         return {"sessionId": peer_id, "closed": True}
 
+    @staticmethod
+    def _peer_expired(peer: _Peer, now: float) -> bool:
+        if peer.connection.connectionState == "connected":
+            # A live ICE connection is itself the liveness signal. Once it drops,
+            # the idle window counts from the last time it was seen connected.
+            peer.touched = now
+            return False
+        return now - peer.touched > PEER_IDLE_TIMEOUT
+
     async def _reap_idle_peers(self) -> None:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(PEER_KEEPALIVE_INTERVAL)
             async with self._lock:
                 now = time.monotonic()
-                expired = [peer_id for peer_id, peer in self._peers.items() if now - peer.touched > 120]
+                expired = [peer_id for peer_id, peer in self._peers.items() if self._peer_expired(peer, now)]
                 for peer_id in expired:
                     try:
                         await self._close_peer(peer_id)
@@ -797,7 +831,11 @@ class MediaManager:
                 return await self._close_peer(self._peer_id(p))
             if action == "webrtc_configuration":
                 return {"iceServers": [], "videoSource": "wda-h264", "screenshotFallback": True,
-                        "audio": "conditional", "audioRequires": "ReplayKit app-audio broadcast consent"}
+                        "audio": "conditional", "audioRequires": "ReplayKit app-audio broadcast consent",
+                        "transport": "lan-only",
+                        "iceNote": "Host candidates only: no STUN or TURN, so the client must reach this machine directly",
+                        "keepaliveIntervalSeconds": PEER_KEEPALIVE_INTERVAL,
+                        "idleTimeoutSeconds": PEER_IDLE_TIMEOUT}
             raise ValueError(f"Unsupported media action: {action}")
 
     async def close(self) -> None:

@@ -1,6 +1,8 @@
 """Media routes and live aiortc / PyAV behavior with a stub screenshot source."""
 
 import asyncio
+import json
+from types import SimpleNamespace
 import base64
 from fractions import Fraction
 from io import BytesIO
@@ -867,3 +869,63 @@ async def test_close_attempts_every_owned_stream_after_one_stop_failure(manager)
     manager.wda.call = original
     await manager.close()
     assert manager._video == {}
+
+
+@pytest.mark.asyncio
+async def test_datachannel_messages_refresh_peer_liveness_and_offer_states_contract(manager):
+    from iphone_agent.control import ChannelController
+    received = []
+
+    class Recorder:
+        async def execute(self, action, params=None):
+            received.append(action)
+            return {}
+
+    channels = ChannelController(Recorder())
+    manager.datachannel_handler = channels.attach
+    client = local_peer()
+    opened = asyncio.Event()
+    channel = client.createDataChannel("control")
+    channel.on("open", opened.set)
+    try:
+        client.addTransceiver("video", direction="recvonly")
+        await client.setLocalDescription(await client.createOffer())
+        answer = await manager.dispatch("webrtc_offer", {"sdp": client.localDescription.sdp,
+                                                          "type": "offer", "videoSource": "screenshot"})
+        assert answer["keepaliveIntervalSeconds"] == module.PEER_KEEPALIVE_INTERVAL
+        assert answer["idleTimeoutSeconds"] == module.PEER_IDLE_TIMEOUT
+        await client.setRemoteDescription(module.RTCSessionDescription(sdp=answer["sdp"], type="answer"))
+        await asyncio.wait_for(opened.wait(), timeout=5)
+        peer = manager._peers[answer["sessionId"]]
+        peer.touched = 0.0
+        channel.send(json.dumps({"id": 1, "method": "portal.Tap", "params": {"x": 1, "y": 2}}))
+        async with asyncio.timeout(5):
+            while peer.touched == 0.0:
+                await asyncio.sleep(.01)
+        assert peer.touched > 0
+    finally:
+        await channels.close()
+        await manager.close()
+        await client.close()
+
+
+def test_reaper_keeps_connected_peers_and_reaps_idle_unconnected_ones():
+    def peer(state, touched):
+        return module._Peer(SimpleNamespace(connectionState=state), None, None, None, (), touched)
+
+    now = 1000.0
+    stale = now - module.PEER_IDLE_TIMEOUT - 1
+    connected = peer("connected", stale)
+    assert not module.MediaManager._peer_expired(connected, now)
+    assert connected.touched == now  # A later drop gets a full idle window from here.
+    assert module.MediaManager._peer_expired(peer("new", stale), now)
+    assert module.MediaManager._peer_expired(peer("connecting", stale), now)
+    assert not module.MediaManager._peer_expired(peer("connecting", now - 1), now)
+
+
+@pytest.mark.asyncio
+async def test_configuration_names_lan_only_transport_without_ice_servers(manager):
+    config = await manager.dispatch("webrtc_configuration", {})
+    assert config["iceServers"] == []
+    assert config["transport"] == "lan-only"
+    assert config["keepaliveIntervalSeconds"] == module.PEER_KEEPALIVE_INTERVAL
