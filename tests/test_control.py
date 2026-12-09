@@ -334,6 +334,7 @@ async def test_scroll_clamps_raw_signed_delta_and_refreshes_geometry(clock):
     try:
         channel.events["message"](scroll(horizontal=32767, vertical=-32768))
         await wait_for(lambda: bool(channel.sent) or controller.execute.await_count == 2)
+        clock.now += control_module.GEOMETRY_TTL + 1  # The cached geometry has expired.
         channel.events["message"](scroll(horizontal=32767, vertical=-32768))
         await wait_for(lambda: bool(channel.sent) or controller.execute.await_count == 4)
         assert channel.sent == []
@@ -568,5 +569,108 @@ async def test_scroll_clipped_to_same_point_does_not_synthesize_tap(clock):
         await wait_for(lambda: bool(channel.sent))
         assert len(channel.sent) == 1
         controller.execute.assert_awaited_once_with("screen_geometry")
+    finally:
+        await channels.close()
+
+
+async def test_geometry_is_reused_within_ttl_and_refreshed_after_any_rpc(clock):
+    controller = AsyncMock()
+    controller.execute.return_value = {"width": 390, "height": 844}
+    channels, channel = ChannelController(controller), Channel()
+    channels.attach(channel)
+    try:
+        for start in (0, .5):
+            send_touch(channel, clock, start, 0)
+            send_touch(channel, clock, start + .1, 1)
+        channel.events["message"](scroll())
+        await wait_for(lambda: controller.execute.await_count == 4)
+        assert [call.args[0] for call in controller.execute.await_args_list] == [
+            "screen_geometry", "touch_actions", "touch_actions", "touch_actions"]
+        channel.events["message"](json.dumps({"id": 1, "method": "portal.Tap", "params": {"x": 1, "y": 2}}))
+        await wait_for(lambda: len(channel.sent) == 1)
+        channel.events["message"](scroll())
+        await wait_for(lambda: controller.execute.await_count == 7)
+        assert [call.args[0] for call in controller.execute.await_args_list][-2:] == ["screen_geometry", "touch_actions"]
+    finally:
+        await channels.close()
+
+
+async def test_backlogged_moves_coalesce_and_queue_overflow_drops_stale_moves_instead_of_closing(clock):
+    release = asyncio.Event()
+    gestures = []
+
+    async def execute(action, params=None):
+        if action == "screen_geometry":
+            await release.wait()
+            return {"width": 390, "height": 844}
+        gestures.append(params["actions"])
+
+    channels, channel = ChannelController(SimpleNamespace(execute=execute)), Channel()
+    channels.attach(channel)
+    try:
+        send_touch(channel, clock, 0, 0, 0)
+        await asyncio.sleep(0)  # The consumer is now blocked on geometry.
+        send_touch(channel, clock, .001, 0, 1)
+        for index in range(1, 600):
+            send_touch(channel, clock, index / 1000, 2, index % 2, x=index)
+        send_touch(channel, clock, .7, 1, 0)
+        send_touch(channel, clock, .8, 1, 1)
+        assert channel.readyState == "open"
+        release.set()
+        await wait_for(lambda: bool(gestures))
+        assert channel.sent == []
+        moves = [action for action in gestures[0] if action["type"] == "pointerMove"]
+        assert len(moves) < 64
+        # The final position of each pointer survives coalescing.
+        assert {action["pointerId"]: action["x"] for action in moves} == {
+            1: pytest.approx(599 * 390 / 1170), 0: pytest.approx(598 * 390 / 1170)}
+    finally:
+        await channels.close()
+
+
+async def test_queue_of_non_move_packets_still_closes_at_capacity():
+    release = asyncio.Event()
+
+    async def execute(action, params=None):
+        await release.wait()
+
+    channels, channel = ChannelController(SimpleNamespace(execute=execute)), Channel()
+    channels.attach(channel)
+    try:
+        for _ in range(control_module.QUEUE_CAPACITY + 2):
+            channel.events["message"](b"\x00" + struct.pack("<BIII", 0, 66, 0, 0))
+        assert channel.readyState == "closed"
+    finally:
+        release.set()
+        await channels.close()
+
+
+async def test_errors_echo_request_id_and_clipboard_sequence():
+    controller = AsyncMock()
+    controller.execute.side_effect = [object(), RuntimeError("pasteboard unavailable")]
+    channels, channel = ChannelController(controller), Channel()
+    channels.attach(channel)
+    try:
+        channel.events["message"](json.dumps({"id": 41, "method": "portal.Tap", "params": {}}))
+        channel.events["message"](bytes.fromhex("09 0102030405060708 00 00000001 61"))
+        await wait_for(lambda: len(channel.sent) == 2)
+        first, second = (json.loads(item) for item in channel.sent)
+        assert first["id"] == 41 and "error" in first
+        assert second["sequence"] == 0x0102030405060708
+        assert "pasteboard unavailable" in second["error"]["message"]
+    finally:
+        await channels.close()
+
+
+async def test_every_message_reports_activity_even_when_rejected():
+    controller = AsyncMock()
+    seen = []
+    channels, channel = ChannelController(controller), Channel()
+    channels.attach(channel, on_activity=lambda: seen.append(1))
+    try:
+        channel.events["message"](b"\x04\x01")
+        channel.events["message"](b"\x01")
+        await wait_for(lambda: bool(channel.sent))
+        assert len(seen) == 2
     finally:
         await channels.close()

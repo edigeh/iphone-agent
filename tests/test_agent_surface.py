@@ -31,7 +31,8 @@ async def call(server, name, arguments):
 async def test_tool_list_gives_every_parameter_a_type():
     tools = {tool.name: tool.input_schema for tool in await cli.create_mcp(Recorder()).list_tools()}
     assert set(tools) == {"iphone_capabilities", "iphone_state", "iphone_screenshot", "iphone_tap", "iphone_swipe",
-                          "iphone_type", "iphone_press", "iphone_open", "iphone_action", "iphone_disconnect"}
+                          "iphone_type", "iphone_press", "iphone_open", "iphone_action", "iphone_disconnect",
+                          "iphone_tap_element", "iphone_actions"}
     assert tools["iphone_tap"]["required"] == ["x", "y"]
     assert tools["iphone_swipe"]["required"] == ["x1", "y1", "x2", "y2"]
     assert tools["iphone_press"]["properties"]["button"]["enum"] == [
@@ -157,7 +158,7 @@ async def test_key_error_that_is_not_a_parameter_the_caller_left_out_is_reported
     with pytest.raises(KeyError):
         await subject.execute("tap", {"x": 1, "y": 2})  # The caller did pass x.
     with pytest.raises(KeyError):
-        await subject.execute("swipe", {})  # Not a parameter name at all.
+        await subject.execute("swipe", {"x1": 1, "y1": 2, "x2": 3, "y2": 4})  # Not a parameter name at all.
 
 
 async def test_missing_parameter_is_journaled_as_a_failed_request():
@@ -569,3 +570,317 @@ async def test_lock_and_unlock_are_not_refused_on_a_locked_phone():
     await subject.execute("global_action", {"name": "lock"})
     await subject.execute("global_action", {"name": "unlock"})
     assert not wda.is_locked
+
+
+# One validated action contract.
+
+from types import SimpleNamespace
+
+from iphone_agent import actions, axtree
+
+
+@pytest.mark.parametrize("action,params,message", [
+    ("launch_app", {}, "Missing parameter 'bundleId': launch_app takes bundleId"),
+    ("stop_app", {}, "Missing parameter 'bundleId': stop_app takes bundleId"),
+    ("deep_link", {}, "Missing parameter 'url': deep_link takes url"),
+    ("key", {}, "Missing parameter 'name': key takes name"),
+    ("clipboard_set", {}, "Missing parameter 'text': clipboard_set takes text"),
+    ("timezone_set", {}, "Missing parameter 'timeZone': timezone_set takes timeZone"),
+    ("type_text", {}, "Missing parameter 'text': type_text takes text"),
+    ("launch_app", {"bundleId": None}, "Missing parameter 'bundleId'"),
+    ("tap", {"x": "abc", "y": 1}, "tap x must be a finite number, not str"),
+    ("tap", {"x": float("nan"), "y": 1}, "tap x must be a finite number"),
+    ("screenshot", {"scale": "big"}, "screenshot scale must be a finite number of at least 0.25"),
+    ("tap", {"x": 1, "y": 2, "z": 3}, "tap does not take 'z'; it accepts x, y"),
+    ("global_action", {"name": "power"}, "global_action name must be one of home, back"),
+    ("swipe", {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "durationMs": 0}, "durationMs must be an integer from 1 to 60000"),
+])
+async def test_malformed_calls_fail_before_the_phone_with_an_actionable_message(action, params, message):
+    subject = controller()
+    with pytest.raises(ValueError, match=message) as caught:
+        await subject.execute(action, params)
+    assert "base64_text" not in str(caught.value)
+    assert subject.wda.requests == []  # Not even the lock was read.
+    assert [event for event, _ in subject.audit.records] == ["request", "result"]
+
+
+async def test_unknown_action_names_the_closest_actions():
+    subject = controller()
+    with pytest.raises(actions.UnknownAction, match=r"Unknown action 'tap_elemnt'.*did you mean tap_element"):
+        await subject.execute("tap_elemnt", {})
+    assert subject.wda.requests == []
+
+
+@pytest.mark.parametrize("params,sent", [
+    ({"bundle_id": "com.example"}, {"bundleId": "com.example"}),
+    ({"package": "com.example"}, {"bundleId": "com.example"}),
+])
+async def test_aliases_reach_the_backend_under_their_canonical_name(params, sent):
+    class Recording(OfflineWDA):
+        async def dispatch(self, action, p):
+            self.dispatched = (action, p)
+
+    wda = Recording()
+    await controller(wda).execute("launch_app", params)
+    assert wda.dispatched == ("launch_app", sent)
+
+
+def test_validation_normalizes_reference_spellings_and_is_idempotent():
+    cases = [
+        ("swipe", {"startX": 1, "startY": 2, "endX": 3, "endY": 4, "duration": 0.4},
+         {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "durationMs": 400}),
+        ("long_press", {"x": 1, "y": 2, "duration_ms": 900}, {"x": 1, "y": 2, "durationMs": 900}),
+        ("deep_link", {"deepLink": "a://b", "package": "com.x"}, {"url": "a://b", "bundleId": "com.x"}),
+        ("timezone_set", {"timezone": "Europe/Lisbon"}, {"timeZone": "Europe/Lisbon"}),
+        ("global_action", {"action": "unlock"}, {"name": "unlock"}),
+        ("key", {"key": "volumeup"}, {"name": "volumeup"}),
+        ("type_text", {"base64_text": base64.b64encode("olá".encode()).decode()}, {"text": "olá"}),
+    ]
+    for action, given, expected in cases:
+        normalized = actions.validate_params(action, given)
+        assert normalized == expected, action
+        assert actions.validate_params(action, normalized) == expected, action
+
+
+def test_every_surface_is_generated_from_the_one_table():
+    from iphone_agent import server
+    for route in ("long_press", "tap_element", "touch_actions", "screen_geometry", "app/deep-link", "app/deepLink"):
+        assert route in server.ROUTES
+    assert server.ROUTES["app/deepLink"] == server.ROUTES["app/deep-link"] == "deep_link"
+    assert core.RPC_ACTIONS is actions.RPC_ACTIONS and core.USAGE is actions.USAGE
+    assert set(actions.RPC_ACTIONS.values()) <= set(actions.ACTIONS)
+    assert set(server.ROUTES.values()) <= set(actions.ACTIONS)
+    assert "native_geometry" not in actions.ACTIONS
+
+
+def test_catalog_describes_actions_without_a_phone_and_hides_plumbing():
+    catalog = {entry["name"]: entry for entry in actions.action_catalog()}
+    json.dumps(catalog)
+    assert {"tap", "tap_element", "long_press", "touch_actions", "screen_geometry", "deep_link"} <= set(catalog)
+    assert not any(name.startswith("webrtc_") for name in catalog)
+    assert "files_fetch" not in catalog and "native_geometry" not in catalog
+    assert catalog["tap"]["required"] == ["x", "y"] and catalog["tap"]["refusedWhileLocked"]
+    assert catalog["launch_app"]["params"]["bundleId"]["aliases"] == ["bundle_id", "package", "packageName"]
+    assert catalog["global_action"]["allowedWhileLocked"] == ["lock", "unlock"]
+
+
+def test_suggestions_follow_routes_rpc_names_and_typos():
+    assert actions.suggest_actions("portal.Tap") == ["tap"]
+    assert actions.suggest_actions("app/deep-link") == ["deep_link"]
+    assert "launch_app" in actions.suggest_actions("lauch_app")
+    assert actions.suggest_actions("") == []
+
+
+@pytest.mark.parametrize("params", [{"action": "unlock"}, {"name": "unlock"}])
+async def test_unlock_is_never_refused_as_input_whichever_key_names_it(params):
+    wda = LockablePhone(locked=True, unlock_works=True)
+    await controller(wda).execute("global_action", params)
+    assert not wda.is_locked and ("POST", "/wda/unlock", {}) in [(m, p, b or {}) for m, p, b in wda.requests]
+
+
+def native_backend(input_available):
+    calls = []
+
+    async def dispatch(action, params):
+        calls.append(action)
+        return "native"
+
+    return SimpleNamespace(input=SimpleNamespace(available=input_available), dispatch=dispatch, calls=calls,
+                           capability_report=lambda: {"unavailable": {} if input_available else {
+                               "tap": "Requires an owned media lease", "swipe": "Requires an owned media lease"}},
+                           close=lambda: None)
+
+
+async def test_tap_and_swipe_go_through_wda_when_native_input_has_no_media_lease():
+    wda = OfflineWDA()
+    subject = controller(wda)
+    subject.native = native_backend(False)
+    await subject.execute("tap", {"x": 1, "y": 2})
+    await subject.execute("swipe", {"x1": 1, "y1": 2, "x2": 3, "y2": 4})
+    assert subject.native.calls == []
+    assert sum(path == "/mobilerun/actions?scale=1" for _, path, _ in wda.requests) == 2
+    capabilities = await subject.execute("capabilities")
+    assert {"tap", "swipe"} <= set(capabilities["implemented"])
+    assert "tap" not in capabilities["unavailable"]
+
+
+async def test_tap_uses_native_input_when_its_lease_is_available():
+    subject = controller()
+    subject.native = native_backend(True)
+    assert await subject.execute("tap", {"x": 1, "y": 2}) == "native"
+    assert subject.native.calls == ["tap"]
+
+
+async def test_device_services_do_not_wait_behind_a_slow_gesture():
+    class SlowWDA(OfflineWDA):
+        def __init__(self):
+            super().__init__()
+            self.release = asyncio.Event()
+
+        async def dispatch(self, action, params):
+            await self.release.wait()
+
+    class Services(Device):
+        async def packages(self):
+            return ["com.example"]
+
+    wda = SlowWDA()
+    subject = Controller(Services(), wda, Journal())
+    gesture = asyncio.create_task(subject.execute("tap", {"x": 1, "y": 2}))
+    await asyncio.sleep(0.01)
+    assert await asyncio.wait_for(subject.execute("packages"), 1) == ["com.example"]
+    second = asyncio.create_task(subject.execute("tap", {"x": 3, "y": 4}))
+    await asyncio.sleep(0.01)
+    assert not second.done()  # Gestures still run one at a time.
+    wda.release.set()
+    await gesture
+    await second
+
+
+async def test_calls_queued_behind_a_failed_session_run_on_the_replacement_instead():
+    class Dying(OfflineWDA):
+        def __init__(self):
+            super().__init__()
+            self.entered, self.fail = asyncio.Event(), asyncio.Event()
+
+        async def dispatch(self, action, params):
+            self.requests.append(("DISPATCH", action, params))
+            self.entered.set()
+            await self.fail.wait()
+            raise ConnectionError("link lost")
+
+    first_wda = Dying()
+    first, second = controller(first_wda), controller()
+
+    async def reconnect():
+        return second, []
+
+    async def close():
+        pass
+
+    host = ControllerHost(first, reconnect, close, lambda error: isinstance(error, ConnectionError))
+    failing = asyncio.create_task(host.execute("tap", {"x": 1, "y": 2}))
+    await first_wda.entered.wait()
+    queued = asyncio.create_task(host.execute("tap", {"x": 3, "y": 4}))
+    await asyncio.sleep(0.01)
+    first_wda.fail.set()
+    with pytest.raises(ConnectionError):
+        await failing
+    await asyncio.wait_for(queued, 2)
+    assert host.controller is second
+    assert [r for r in first_wda.requests if r[0] == "DISPATCH"] == [("DISPATCH", "tap", {"x": 1, "y": 2})]
+    assert any(path == "/mobilerun/actions?scale=1" for _, path, _ in second.wda.requests)
+
+
+def compact_fixture():
+    def node(kind, bounds, **fields):
+        left, top, right, bottom = bounds
+        return {"className": kind, "boundsInScreen": {"left": left, "top": top, "right": right, "bottom": bottom},
+                "children": fields.pop("children", []), **fields}
+
+    return {"truncated": False, "phone_state": {"packageName": "com.example", "keyboardVisible": False},
+            "a11y_tree": node("XCUIElementTypeApplication", (0, 0, 393, 852), packageName="com.example", children=[
+                node("XCUIElementTypeOther", (0, 0, 393, 852), children=[  # An empty container.
+                    node("XCUIElementTypeButton", (10, 100, 110, 140), contentDescription="Continue", resourceId="next"),
+                    node("XCUIElementTypeStaticText", (10, 200, 300, 220), text="Welcome"),
+                    node("XCUIElementTypeSecureTextField", (10, 300, 300, 340), contentDescription="Password",
+                         value="hunter2", text="hunter2"),
+                    node("XCUIElementTypeButton", (10, 400, 110, 440), contentDescription="Continue"),
+                    node("XCUIElementTypeButton", (10, 900, 110, 940), contentDescription="Offscreen"),
+                ])])}
+
+
+def test_compact_state_keeps_labelled_or_actionable_nodes_with_refs_and_tap_points():
+    compact = axtree.compact_state(compact_fixture())
+    assert compact["app"] == "com.example" and compact["truncated"] is False
+    assert compact["screen"] == {"width": 393, "height": 852}
+    elements = compact["elements"]
+    assert [element["ref"] for element in elements] == ["e1", "e2", "e3", "e4"]
+    assert elements[0] == {"ref": "e1", "role": "Button", "label": "Continue", "identifier": "next",
+                           "bounds": [10, 100, 110, 140], "tap": [60, 120]}
+    assert elements[1]["label"] == "Welcome"
+    assert elements[2]["label"] == "Password" and elements[2]["value"] == "••••"
+    assert "hunter2" not in json.dumps(compact)
+
+
+def test_resolve_element_finds_one_match_or_lists_the_candidates():
+    elements = axtree.compact_state(compact_fixture())["elements"]
+    assert axtree.resolve_element(elements, ref="e2")["label"] == "Welcome"
+    assert axtree.resolve_element(elements, identifier="next")["tap"] == [60, 120]
+    assert axtree.resolve_element(elements, label="continue", nth=1)["ref"] == "e4"
+    with pytest.raises(ValueError, match=r"2 elements have label 'Continue': \[0\] e1 .*\[1\] e4"):
+        axtree.resolve_element(elements, label="Continue")
+    with pytest.raises(ValueError, match="No element on screen has label 'Cont'. Similar: e1"):
+        axtree.resolve_element(elements, label="Cont")
+
+
+async def test_tap_element_by_label_taps_the_centre_of_the_resolved_element():
+    class Screen(OfflineWDA):
+        async def state(self):
+            return compact_fixture()
+
+    wda = Screen()
+    result = await controller(wda).execute("tap_element", {"label": "Welcome"})
+    assert result["tapped"]["ref"] == "e2"
+    taps = [body for _, path, body in wda.requests if path == "/mobilerun/actions?scale=1"]
+    assert taps[0][0] == {"type": "pointerDown", "x": 155, "y": 210}
+
+
+async def test_state_compact_returns_the_short_view():
+    class Screen(OfflineWDA):
+        async def state(self):
+            return compact_fixture()
+
+    compact = await controller(Screen()).execute("state", {"compact": True})
+    assert compact["elements"][0]["ref"] == "e1"
+
+
+async def test_mcp_tap_element_forwards_explicit_nth_zero():
+    class DuplicateScreen(OfflineWDA):
+        async def state(self):
+            return compact_fixture()
+
+    mcp = cli.create_mcp(controller(DuplicateScreen()))
+    is_error, text = await call(mcp, "iphone_tap_element", {"label": "Continue", "nth": 0})
+    assert not is_error
+    assert json.loads(text)["result"]["tapped"]["ref"] == "e1"
+
+
+async def test_mcp_observe_error_does_not_mask_successful_action():
+    class FailObserve:
+        async def execute(self, action, params=None):
+            if action == "tap":
+                return None
+            raise RuntimeError("screen read timed out")
+
+    mcp = cli.create_mcp(FailObserve())
+    is_error, text = await call(mcp, "iphone_tap", {"x": 10, "y": 20, "observe": "summary"})
+    assert not is_error
+    payload = json.loads(text)
+    assert payload["result"] is None
+    assert "screen read timed out" in payload["observeError"]
+
+
+async def test_network_binding_validate_requeries_after_concurrent_invalidate(monkeypatch):
+    from iphone_agent.network import NetworkBinding
+
+    binding = NetworkBinding("00008140-TEST", "http://[fd00::1]:8100")
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def fake_fresh():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+        binding._validated_at = asyncio.get_running_loop().time()
+        return {}
+
+    monkeypatch.setattr(binding, "_fresh_details", fake_fresh)
+    task = asyncio.create_task(binding.validate(max_age=5.0))
+    await started.wait()
+    binding.invalidate()
+    release.set()
+    await task
+    assert calls == 2

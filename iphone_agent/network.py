@@ -15,12 +15,13 @@ import os
 from pathlib import Path
 import signal
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from .transport import DirectConnection
-from .wda import WDAClient
+from .wda import WDAClient, WDAError
 
 
 class NetworkBindingError(RuntimeError):
@@ -63,8 +64,20 @@ class WDATransportError(RecoverableNetworkError, ConnectionError):
     """A WDA response was lost; the requested action must not be replayed."""
 
 
-def is_recoverable_error(error: BaseException) -> bool:
-    """Identity failures and cancellation override transient grouped failures."""
+# How long one CoreDevice identity check vouches for the binding of ordinary WDA requests. Any
+# transport failure, binding failure or WDA session replacement drops it at once; startup, media
+# connections and lock-state reads always query CoreDevice afresh.
+VALIDATION_MAX_AGE = 5.0
+
+
+def is_recoverable_error(error: BaseException, *, connection_loss: bool = False) -> bool:
+    """Identity failures and cancellation override transient grouped failures.
+
+    ``connection_loss`` also counts a dropped connection (``ConnectionError``,
+    ``aiohttp.ClientConnectionError``) as recoverable, so a lost USB forward and a lost
+    paired-network link recover the same way. Startup leaves it off: a link that drops while
+    connecting is reported to the caller at once instead of retried until the deadline.
+    """
     leaves = []
 
     def visit(exc):
@@ -79,7 +92,9 @@ def is_recoverable_error(error: BaseException) -> bool:
            (isinstance(exc, NetworkBindingError) and not isinstance(exc, RecoverableNetworkError))
            for exc in leaves):
         return False
-    return any(isinstance(exc, RecoverableNetworkError) for exc in leaves)
+    recoverable = ((RecoverableNetworkError, aiohttp.ClientConnectionError, ConnectionError)
+                   if connection_loss else RecoverableNetworkError)
+    return any(isinstance(exc, recoverable) for exc in leaves)
 
 
 def _parse_origin(url: str) -> tuple[str, str, int, ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -110,16 +125,19 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group of only zombies.
         pass
     try:
         await asyncio.wait_for(process.wait(), timeout=2)
     except TimeoutError:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
-        await asyncio.wait_for(process.wait(), timeout=2)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2)
+        except TimeoutError as exc:
+            raise CoreDeviceTimeoutError(f"CoreDevice query process {process.pid} did not exit after SIGKILL") from exc
 
 
 async def _coredevice_query_once(udid: str, timeout: float, kind: str) -> dict:
@@ -181,14 +199,27 @@ def _error_chain(error):
         error = _user_info(error, "NSUnderlyingError").get("error")
 
 
+# Phones whose developer disk image this process saw mounted. A reboot unmounts it, and a reboot
+# first breaks the link, so transport and disconnect errors forget the phone.
+_mounted_images: set[str] = set()
+
+
+def forget_developer_image(udid: str) -> None:
+    """Make the next ``ensure_developer_image`` for ``udid`` ask CoreDevice again."""
+    _mounted_images.discard(udid)
+
+
 async def ensure_developer_image(udid: str, timeout: float) -> None:
     """Mount Xcode's developer disk image if it is not mounted yet.
 
     The image unmounts at every phone reboot and xcodebuild cannot launch WDA
     without it. Mount failures are recoverable, so startup retries until its
     deadline: a locked phone waits for the unlock, and paired-network links
-    intermittently fail with assertion or device-property errors.
+    intermittently fail with assertion or device-property errors. Once mounted,
+    later calls in this process skip the query until ``forget_developer_image``.
     """
+    if udid in _mounted_images:
+        return
     with tempfile.TemporaryDirectory(prefix="iphone-agent-coredevice-") as directory:
         output = Path(directory) / "ddiServices.json"
         process = await asyncio.create_subprocess_exec(
@@ -208,11 +239,16 @@ async def ensure_developer_image(udid: str, timeout: float) -> None:
             with output.open("r", encoding="utf-8") as stream:
                 data = json.load(stream)
         except (OSError, ValueError) as exc:
+            if status != 0:
+                # devicectl exits without a result when the link drops mid-query, as on a sleeping Wi-Fi phone.
+                raise DeveloperImageUnavailableError(
+                    f"Developer disk image query failed with exit status {status} and no result") from exc
             raise NetworkBindingError(f"Developer disk image query failed with exit status {status}") from exc
     if not isinstance(data, dict):
         raise NetworkBindingError("Developer disk image query result must be a JSON object")
     info = data.get("info")
     if status == 0 and isinstance(info, dict) and info.get("outcome") == "success":
+        _mounted_images.add(udid)
         return
     chain = list(_error_chain(data.get("error")))
     if any(error.get("code") == IMAGE_MOUNTER_DEVICE_LOCKED for error in chain):
@@ -296,6 +332,10 @@ class NetworkBinding:
         self.udid = udid
         self.origin, self.host, self.port, self._address = _parse_origin(wda_url)
         self.timeout = timeout
+        self._validated_at: float | None = None  # Start time of the newest query that validated.
+        self._generation = 0
+        self._inflight: asyncio.Future | None = None
+        self._inflight_started = 0.0
 
     @classmethod
     async def for_device(cls, udid: str, port: int = 8100) -> "NetworkBinding":
@@ -318,10 +358,58 @@ class NetworkBinding:
         binding = cls(udid, f"http://{host}:{port}")
         return binding
 
-    async def validate(self) -> "NetworkBinding":
-        data = await _coredevice_details(self.udid, self.timeout)
-        self._validate_details(data)
+    async def validate(self, max_age: float = 0.0) -> "NetworkBinding":
+        """Check the binding against CoreDevice.
+
+        ``max_age`` 0 always queries. A positive ``max_age`` accepts a validation whose query
+        started at most that many seconds ago, and joins a query already running, so callers
+        under load share one ``devicectl`` process.
+        """
+        if (isinstance(max_age, bool) or not isinstance(max_age, (int, float))
+                or not math.isfinite(max_age) or max_age < 0):
+            raise ValueError("Validation max_age must be a finite non-negative number")
+        if max_age == 0:
+            await self._fresh_details()
+            return self
+        now = time.monotonic()
+        if self._validated_at is not None and now - self._validated_at <= max_age:
+            return self
+        loop = asyncio.get_running_loop()
+        generation = self._generation
+        query = self._inflight
+        if query is None or query.done() or query.get_loop() is not loop or now - self._inflight_started > max_age:
+            query = self._inflight = loop.create_task(self._fresh_details(), name="iphone-agent-binding-validate")
+            self._inflight_started = now
+            query.add_done_callback(self._settled)
+        # One caller's cancellation must not cancel the query the others wait on.
+        await asyncio.shield(query)
+        if self._generation != generation:
+            await self._fresh_details()
         return self
+
+    def _settled(self, query: asyncio.Future) -> None:
+        if self._inflight is query:
+            self._inflight = None
+        if not query.cancelled():
+            query.exception()  # Retrieved here, so a query every waiter abandoned is not reported as lost.
+
+    def invalidate(self) -> None:
+        """Forget the last validation, so the next request queries CoreDevice again."""
+        self._generation += 1
+        self._validated_at = None
+
+    async def _fresh_details(self) -> dict:
+        generation, started = self._generation, time.monotonic()
+        try:
+            details = await _coredevice_details(self.udid, self.timeout)
+            self._validate_details(details)
+        except Exception:
+            self.invalidate()
+            raise
+        # A failure reported while this query ran is newer than its answer.
+        if generation == self._generation and (self._validated_at is None or started > self._validated_at):
+            self._validated_at = started
+        return details
 
     @staticmethod
     def _details_address(data: dict, udid: str):
@@ -362,8 +450,7 @@ class NetworkBinding:
 
     async def passcode_required(self) -> bool:
         """Read lock state only after fresh exact-hardware identity validation."""
-        details = await _coredevice_details(self.udid, self.timeout)
-        self._validate_details(details)
+        details = await self._fresh_details()
         identifier = details["result"].get("identifier")
         if not isinstance(identifier, str) or not identifier:
             raise NetworkBindingError("CoreDevice returned no device identifier for lock state")
@@ -403,9 +490,16 @@ class BoundWDAClient(WDAClient):
         super().__init__(binding.origin, timeout=timeout)
 
     async def call(self, method: str, path: str, body=None, *, request_timeout: float | None = None):
-        await self.binding.validate()
+        await self.binding.validate(max_age=VALIDATION_MAX_AGE)
         try:
             kwargs = {} if request_timeout is None else {"request_timeout": request_timeout}
             return await super().call(method, path, body, **kwargs)
         except (aiohttp.ClientError, TimeoutError, ConnectionError) as exc:
+            self.binding.invalidate()
+            forget_developer_image(self.binding.udid)
             raise WDATransportError("WDA transport failed; the action outcome may be unknown") from exc
+        except WDAError as exc:
+            if exc.code == "invalid session id":
+                # Another client or a runner restart replaced the WDA session: check the phone again.
+                self.binding.invalidate()
+            raise

@@ -6,9 +6,20 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Unified declarative action registry (`iphone_agent/actions.py`) driving parameter validation, usage hints, HTTP routes, JSON-RPC methods, GET query coercion, and phone-free action discovery (`iphone_actions`, `GET /actions`, `iphone-agent call --list`)
+- Compact `iphone_state` view (default) with snapshot refs and precomputed tap points, typed `iphone_tap_element` tool (`ref`, `label`, `identifier`, `nth`), optional post-action `observe` read-back, and structured JSON MCP error payloads
+- Cooperative phone handoff via `--wait-for-phone SECONDS` and cancelable in-flight connects via `iphone_disconnect`
+- `doctor --udid` prerequisite checks (exit code 3 when not ready), enriched `devices` output, `--version`, full CLI `--help` defaults, and `scripts/install-tool.sh`
+
 ### Changed
 
-- `setup` requires `--source`, the path to your WebDriverAgent checkout. The previous default pointed to a path that only existed on the maintainer's machine.
+- Replaced the single controller mutex with a reconnect gate plus separate UI, device-service, and media lanes; native mode falls back to WDA for tap and swipe when no owned media lease is present
+- Cached paired-network CoreDevice binding validation for 5 seconds with coalesced in-flight queries and transport-error invalidation, unified USB and paired-network recovery, and added runner exit and keep-awake link-loss recovery triggers
+- Cached live-control screen geometry, coalesced queued move/scroll packets, kept connected WebRTC peers alive on data-channel activity, applied WDA PNG settings once per session, and rotated the audit journal during append
+- `setup` defaults `--source` to `<home>/WebDriverAgent` (printing clone instructions when missing), derives a team-scoped default `--bundle-id`, checks lock state before building, and reports targeted xcodebuild failure hints
+- `--home` is now accepted before or after every subcommand
 
 ## [0.1.0]
 

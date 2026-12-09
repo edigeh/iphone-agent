@@ -300,3 +300,49 @@ def test_build_with_an_unreadable_directory_is_still_removed(tmp_path):
         if sealed.exists():
             sealed.chmod(0o700)
     assert [path for path, _ in removed] == [stale] and not stale.exists()
+
+
+async def test_async_tidy_runs_off_the_event_loop_and_keeps_it_responsive(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    loop_thread = threading.get_ident()
+    started, finish = threading.Event(), threading.Event()
+    ran_on = []
+
+    def slow_prune(home, keep=()):
+        ran_on.append(threading.get_ident())
+        started.set()
+        finish.wait(5)
+        return []
+
+    monkeypatch.setattr(housekeeping, "prune_builds", slow_prune)
+    tidy = asyncio.create_task(housekeeping.tidy_state_directory_async(tmp_path, 30, None))
+    await asyncio.to_thread(started.wait, 5)
+    ticks = 0
+    for _ in range(3):  # The loop keeps running while the removal is still in progress.
+        await asyncio.sleep(0.01)
+        ticks += 1
+    assert not tidy.done() and ticks == 3
+    finish.set()
+    await asyncio.wait_for(tidy, 5)
+    assert ran_on and ran_on[0] != loop_thread
+
+
+async def test_async_tidy_never_raises_and_still_writes_its_entry(tmp_path, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(housekeeping, "prune_builds", broken)
+    recordings = tmp_path / "recordings"
+    recordings.mkdir()
+    old = recordings / "recording-a.mp4"
+    old.write_bytes(b"x" * 3)
+    _aged(old, 40)
+    entries = []
+
+    class Journal:
+        def append(self, event, **fields):
+            entries.append(event)
+
+    await housekeeping.tidy_state_directory_async(tmp_path, 30, Journal())
+    assert entries == ["housekeeping"] and not old.exists()

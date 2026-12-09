@@ -39,6 +39,23 @@ class FinishedProcess:
         return 0
 
 
+@pytest.fixture(autouse=True)
+def no_mounted_images():
+    network._mounted_images.clear()
+    yield
+    network._mounted_images.clear()
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The binding's clock: real time plus an offset a test can move forward."""
+    import time as real_time
+    from types import SimpleNamespace
+    offset = [0.0]
+    monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: real_time.monotonic() + offset[0]))
+    return offset
+
+
 @pytest.fixture
 def devicectl(monkeypatch):
     state = {"data": inventory(), "commands": [], "outputs": [], "lock_data": {"info": {"outcome": "success", "commandType": "devicectl.device.info.lockState"}, "result": {
@@ -460,7 +477,7 @@ async def test_bound_direct_connection_rechecks_before_open(devicectl):
 
 
 @pytest.mark.asyncio
-async def test_bound_wda_client_rechecks_each_request(devicectl, monkeypatch):
+async def test_bound_wda_client_rechecks_once_the_freshness_window_passes(devicectl, monkeypatch, clock):
     calls = []
 
     async def fake_call(self, method, path, body=None):
@@ -471,12 +488,118 @@ async def test_bound_wda_client_rechecks_each_request(devicectl, monkeypatch):
     binding = network.NetworkBinding(UDID, f"http://[{IP}]:8100")
     client = network.BoundWDAClient(binding)
     assert await client.call("GET", "/status") == {"ready": True}
-    assert len(devicectl["commands"]) == 1
+    assert await client.call("GET", "/status") == {"ready": True}
+    assert len(devicectl["commands"]) == 1  # Inside the window one CoreDevice check covers both.
     devicectl["data"] = inventory(udid="OTHER")
+    clock[0] += network.VALIDATION_MAX_AGE + 0.1
     with pytest.raises(network.NetworkBindingError, match="hardware UDID"):
         await client.call("GET", "/status")
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert len(devicectl["commands"]) == 2
+    # A failed check is never cached: the next request queries again at once.
+    with pytest.raises(network.NetworkBindingError, match="hardware UDID"):
+        await client.call("GET", "/status")
+    assert len(devicectl["commands"]) == 3 and len(calls) == 2
+
+
+async def test_concurrent_cached_checks_share_one_devicectl_query(devicectl, monkeypatch):
+    gate = asyncio.Event()
+    original = network._coredevice_details
+
+    async def slow(udid, timeout):
+        await gate.wait()
+        return await original(udid, timeout)
+
+    monkeypatch.setattr(network, "_coredevice_details", slow)
+    binding = network.NetworkBinding(UDID, f"http://[{IP}]:8100")
+    waiters = [asyncio.create_task(binding.validate(max_age=5.0)) for _ in range(5)]
+    await asyncio.sleep(0)
+    waiters[0].cancel()  # One waiter giving up does not cancel the shared query.
+    gate.set()
+    results = await asyncio.gather(*waiters, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert all(result is binding for result in results[1:])
+    assert len(devicectl["commands"]) == 1
+    await binding.validate(max_age=5.0)
+    assert len(devicectl["commands"]) == 1
+    await binding.validate()  # max_age 0 is a full validation every time.
+    assert len(devicectl["commands"]) == 2
+
+
+async def test_validation_is_stamped_when_its_query_starts(devicectl, monkeypatch, clock):
+    original = network._coredevice_details
+
+    async def slow(udid, timeout):
+        clock[0] += 4.0  # The query itself takes four seconds.
+        return await original(udid, timeout)
+
+    monkeypatch.setattr(network, "_coredevice_details", slow)
+    binding = network.NetworkBinding(UDID, f"http://[{IP}]:8100")
+    await binding.validate(max_age=5.0)
+    clock[0] += 1.5  # 5.5 s after the query started, 1.5 s after it answered.
+    await binding.validate(max_age=5.0)
+    assert len(devicectl["commands"]) == 2
+
+
+@pytest.mark.parametrize("max_age", [-1, float("nan"), float("inf"), True, "5"])
+async def test_validation_max_age_must_be_finite_non_negative(max_age):
+    with pytest.raises(ValueError, match="max_age"):
+        await network.NetworkBinding(UDID, f"http://[{IP}]:8100").validate(max_age=max_age)
+
+
+@pytest.mark.parametrize("failure", ["transport", "session"])
+async def test_transport_error_or_session_replacement_drops_the_cached_validation(devicectl, monkeypatch, failure):
+    import aiohttp
+    outcomes = []
+
+    async def request(self, method, path, body=None):
+        if outcomes:
+            raise outcomes.pop(0)
+        return {"ok": True}
+
+    monkeypatch.setattr(network.WDAClient, "call", request)
+    client = network.BoundWDAClient(network.NetworkBinding(UDID, f"http://[{IP}]:8100"))
+    network._mounted_images.add(UDID)
+    await client.call("GET", "/status")
+    assert len(devicectl["commands"]) == 1
+    outcomes.append(aiohttp.ClientConnectionError("gone") if failure == "transport" else
+                    network.WDAError("POST", "/session/x/wda/keys", 404, "invalid session id", "ended"))
+    with pytest.raises(network.WDATransportError if failure == "transport" else network.WDAError):
+        await client.call("POST", "/wda/keys", {})
+    await client.call("GET", "/status")
+    assert len(devicectl["commands"]) == 2
+    assert (UDID in network._mounted_images) is (failure == "session")
+
+
+async def test_transport_error_while_a_check_runs_is_not_overwritten_by_its_answer(devicectl, monkeypatch):
+    gate = asyncio.Event()
+    original = network._coredevice_details
+
+    started = asyncio.Event()
+
+    async def slow(udid, timeout):
+        started.set()
+        await gate.wait()
+        return await original(udid, timeout)
+
+    monkeypatch.setattr(network, "_coredevice_details", slow)
+    binding = network.NetworkBinding(UDID, f"http://[{IP}]:8100")
+    check = asyncio.create_task(binding.validate(max_age=5.0))
+    await started.wait()
+    binding.invalidate()
+    gate.set()
+    await check
+    await binding.validate(max_age=5.0)
+    assert len(devicectl["commands"]) == 2
+
+
+async def test_media_connections_and_lock_reads_always_validate_afresh(devicectl):
+    binding = network.NetworkBinding(UDID, f"http://[{IP}]:8100")
+    await binding.validate(max_age=5.0)
+    await binding.connection_factory(UDID, 9200).open()
+    await binding.passcode_required()
+    inventory_reads = [c for c, _ in devicectl["commands"] if c[:4] == ("xcrun", "devicectl", "list", "devices")]
+    assert len(inventory_reads) == 3
 
 
 @pytest.mark.parametrize("timeout", [0.1, 30, 300])
@@ -795,9 +918,101 @@ async def test_developer_image_error_names_each_nested_reason_once(monkeypatch):
     assert str(raised.value) == "Developer disk image is unavailable: error 12040; error -402652907"
 
 
-@pytest.mark.parametrize("payload", [None, ["not", "an", "object"]])
-async def test_unreadable_developer_image_result_is_fatal(monkeypatch, payload):
-    fake_devicectl(monkeypatch, payload, 1, [])
+@pytest.mark.parametrize("payload,status", [(None, 0), (["not", "an", "object"], 1)])
+async def test_unreadable_developer_image_result_is_fatal(monkeypatch, payload, status):
+    fake_devicectl(monkeypatch, payload, status, [])
     with pytest.raises(network.NetworkBindingError, match="Developer disk image") as raised:
         await network.ensure_developer_image(UDID, 30)
     assert not network.is_recoverable_error(raised.value)
+
+
+async def test_failed_developer_image_query_without_a_result_is_recoverable(monkeypatch):
+    fake_devicectl(monkeypatch, None, 1, [])
+    with pytest.raises(network.DeveloperImageUnavailableError, match="exit status 1") as raised:
+        await network.ensure_developer_image(UDID, 30)
+    assert network.is_recoverable_error(raised.value)
+
+
+async def test_mounted_developer_image_is_not_queried_again_until_forgotten(monkeypatch):
+    commands = []
+    fake_devicectl(monkeypatch, {"info": {"outcome": "success"}, "result": {}}, 0, commands)
+    await network.ensure_developer_image(UDID, 30)
+    await network.ensure_developer_image(UDID, 30)
+    assert len(commands) == 1
+    await network.ensure_developer_image("OTHER-PHONE", 30)
+    assert len(commands) == 2
+    network.forget_developer_image(UDID)
+    await network.ensure_developer_image(UDID, 30)
+    assert len(commands) == 3
+
+
+async def test_failed_developer_image_query_is_not_remembered(monkeypatch):
+    commands = []
+    fake_devicectl(monkeypatch, {"info": {"outcome": "failed"}, "error": ddi_error(3)}, 1, commands)
+    for _ in range(2):
+        with pytest.raises(network.DeveloperImageUnavailableError):
+            await network.ensure_developer_image(UDID, 30)
+    assert len(commands) == 2
+
+
+@pytest.mark.parametrize("error", [ConnectionResetError("reset"), BrokenPipeError("pipe")])
+def test_lost_connections_share_the_recovery_rule(error):
+    import aiohttp
+    from functools import partial
+    lost = partial(network.is_recoverable_error, connection_loss=True)
+    assert lost(error)
+    assert lost(aiohttp.ClientConnectionError("lost"))
+    assert lost(aiohttp.ServerDisconnectedError())
+    assert lost(BaseExceptionGroup("startup", [error]))
+    assert lost(network.WDATransportError("lost"))
+    # Identity failures and cancellation still win over a transient leaf.
+    assert not lost(BaseExceptionGroup("startup", [error, network.NetworkBindingError("x")]))
+    assert not lost(BaseExceptionGroup("startup", [error, asyncio.CancelledError()]))
+    assert not lost(RuntimeError("other"))
+    # Startup keeps its rule: a dropped link while connecting is reported, not retried.
+    assert not network.is_recoverable_error(error)
+    assert not network.is_recoverable_error(aiohttp.ServerDisconnectedError())
+
+
+@pytest.mark.parametrize("denied", ["sigterm", "sigkill"])
+async def test_zombie_process_group_eperm_is_tolerated_while_stopping(monkeypatch, denied):
+    signals = []
+
+    class Exiting:
+        pid = 4242
+        returncode = None
+
+        def __init__(self):
+            self.waits = 0
+
+        async def wait(self):
+            self.waits += 1
+            if self.waits == 1 and denied == "sigkill":
+                await asyncio.sleep(10)
+            return 0
+
+    def killpg(pid, number):
+        signals.append(number)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(network.os, "killpg", killpg)
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(network.asyncio, "wait_for", lambda awaitable, timeout: real_wait_for(awaitable, 0.05))
+    await network._stop_process(Exiting())
+    assert len(signals) == (1 if denied == "sigterm" else 2)
+
+
+async def test_process_that_outlives_sigkill_is_a_core_device_timeout(monkeypatch):
+    class Stuck:
+        pid = 4242
+        returncode = None
+
+        async def wait(self):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(network.os, "killpg", lambda pid, number: None)
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(network.asyncio, "wait_for", lambda awaitable, timeout: real_wait_for(awaitable, 0.01))
+    with pytest.raises(network.CoreDeviceTimeoutError, match="SIGKILL") as raised:
+        await network._stop_process(Stuck())
+    assert network.is_recoverable_error(raised.value)

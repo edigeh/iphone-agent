@@ -8,6 +8,9 @@ from aiohttp import web
 
 from iphone_agent.wda import WDAClient, WDAError
 
+# The first bytes of a PNG, enough for the client's format check.
+PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
+
 
 @pytest.fixture
 async def wda_server():
@@ -28,7 +31,7 @@ async def wda_server():
         elif request.path == "/wda/getPasteboard":
             value = base64.b64encode(b"hello").decode()
         elif request.path == "/screenshot":
-            value = "aW1hZ2U="
+            value = PNG_B64
         else:
             value = None
         return web.json_response({"value": value})
@@ -135,7 +138,7 @@ async def test_keyboard_session_and_focused_clear(wda_server):
 async def test_screenshot_sets_png_using_real_settings_route(wda_server):
     url, requests = wda_server
     async with WDAClient(url) as wda:
-        assert await wda.screenshot() == "aW1hZ2U="
+        assert await wda.screenshot() == PNG_B64
     assert requests[1] == ("POST", "/session/test-session/appium/settings", {"settings": {"screenshotQuality": 0}})
     assert requests[2] == ("GET", "/screenshot", None)
 
@@ -707,3 +710,130 @@ async def test_a_locked_reading_is_never_reused(lock_server):
         reply["value"] = False
         assert await wda.locked(max_age=60.0) is False  # The unlock is seen at once.
     assert len(requests) == 2
+
+
+# Session settings, geometry fallbacks and error wording.
+
+class ScriptedWDA(WDAClient):
+    """The real client's logic, with the phone's answers supplied per path."""
+
+    def __init__(self, answers, **kwargs):
+        super().__init__("http://127.0.0.1:1", **kwargs)
+        self.answers, self.requests = answers, []
+
+    async def call(self, method, path, body=None, *, request_timeout=None):
+        self.requests.append((method, path, body))
+        if path == "/session":
+            return {"sessionId": "S"}
+        answer = self.answers.get(path)
+        if callable(answer):
+            return answer()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def paths(self):
+        return [path for _, path, _ in self.requests]
+
+
+async def test_screenshot_settings_are_applied_once_per_session_and_again_after_replacement():
+    wda = ScriptedWDA({"/screenshot": PNG_B64})
+    await wda.screenshot()
+    await wda.screenshot()
+    assert wda.paths().count("/session/S/appium/settings") == 1
+    wda._session_id = None  # Another client or a runner restart replaced the session.
+    await wda.screenshot()
+    assert wda.paths().count("/session/S/appium/settings") == 2
+
+
+async def test_non_png_screenshot_reapplies_the_setting_and_takes_one_more():
+    images = iter(["AAAAAAAAAAAAAAAA", PNG_B64])  # HEIC-like bytes first, then PNG.
+    wda = ScriptedWDA({"/screenshot": lambda: next(images)})
+    assert await wda.screenshot() == PNG_B64
+    assert wda.paths() == ["/session", "/session/S/appium/settings", "/screenshot",
+                           "/session/S/appium/settings", "/screenshot"]
+
+
+async def test_screenshot_that_stays_non_png_is_an_error_not_a_bad_image():
+    wda = ScriptedWDA({"/screenshot": "AAAAAAAAAAAAAAAA"})
+    with pytest.raises(WDAError, match="not a PNG"):
+        await wda.screenshot()
+    assert wda.paths().count("/screenshot") == 2
+
+
+TRUNCATED_WITH_ROOT = {"truncated": True, "a11y_tree": {"boundsInScreen": {"left": 0, "top": 0, "right": 393, "bottom": 852}}}
+TRUNCATED_NO_ROOT = {"truncated": True, "a11y_tree": {}}
+
+
+async def test_truncated_snapshot_still_gives_geometry_from_its_root_frame():
+    wda = ScriptedWDA({"/mobilerun/state?scale=1": TRUNCATED_WITH_ROOT})
+    assert await wda.dispatch("screen_geometry", {}) == {"width": 393.0, "height": 852.0}
+
+
+async def test_truncated_snapshot_without_a_root_frame_uses_the_cached_size_then_wda_screen():
+    states = iter([TRUNCATED_WITH_ROOT, TRUNCATED_NO_ROOT])
+    wda = ScriptedWDA({"/mobilerun/state?scale=1": lambda: next(states),
+                       "/wda/screen": {"screenSize": {"width": 1, "height": 1}}})
+    assert await wda._screen_size() == (393.0, 852.0)
+    assert await wda._screen_size() == (393.0, 852.0)  # Cached; /wda/screen not asked.
+    assert "/wda/screen" not in wda.paths()
+    fresh = ScriptedWDA({"/mobilerun/state?scale=1": TRUNCATED_NO_ROOT,
+                         "/wda/screen": {"screenSize": {"width": 390, "height": 844}, "scale": 3}})
+    await fresh.dispatch("global_action", {"name": "back"})  # The first call of a session works too.
+    assert ("POST", "/mobilerun/actions?scale=1", [
+        {"type": "pointerDown", "x": 5, "y": 422.0},
+        {"type": "pointerMove", "x": 390 * 0.65, "y": 422.0, "duration": 300},
+        {"type": "pointerUp", "x": 390 * 0.65, "y": 422.0}]) in fresh.requests
+
+
+async def test_home_key_uses_the_app_switcher_aware_home_gesture():
+    wda = ScriptedWDA({})
+    used = []
+
+    async def home():
+        used.append("home")
+
+    wda.home = home
+    await wda.dispatch("key", {"name": "home"})
+    await wda.dispatch("key", {"key_code": 3})
+    assert used == ["home", "home"]
+    assert "/session/S/wda/pressButton" not in wda.paths()
+
+
+async def test_home_that_does_not_settle_says_so():
+    wda = ScriptedWDA({}, timeout=0.05)
+
+    async def never():
+        await asyncio.sleep(3600)
+
+    wda._home = never
+    with pytest.raises(TimeoutError, match=r"home did not settle within 0s"):
+        await wda.global_action("home")
+
+
+async def test_clear_without_a_focused_field_says_to_tap_the_field_first():
+    wda = ScriptedWDA({"/session/S/element/active": WDAError("GET", "/element/active", 404, "no such element",
+                                                             "unable to find an element")})
+    with pytest.raises(ValueError, match="No focused field; tap the field first"):
+        await wda.dispatch("type_text", {"text": "hi", "clear": True})
+    assert "/session/S/wda/keys" not in wda.paths()
+
+
+async def test_unknown_action_suggests_names_instead_of_a_wda_error():
+    wda = ScriptedWDA({})
+    with pytest.raises(ValueError, match=r"Unknown action 'tapp'.*did you mean tap"):
+        await wda.dispatch("tapp", {})
+    assert wda.requests == []
+
+
+@pytest.mark.parametrize("action,params,message", [
+    ("launch_app", {}, "Missing parameter 'bundleId'"),
+    ("deep_link", {"bundleId": "com.example"}, "Missing parameter 'url'"),
+    ("tap", {"x": "abc", "y": 1}, "tap x must be a finite number"),
+    ("clipboard_set", {}, "Missing parameter 'text'"),
+])
+async def test_wda_dispatch_checks_parameters_before_any_request(action, params, message):
+    wda = ScriptedWDA({})
+    with pytest.raises(ValueError, match=message):
+        await wda.dispatch(action, params)
+    assert wda.requests == []

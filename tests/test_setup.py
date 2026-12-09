@@ -62,6 +62,11 @@ keep = ( source code );
     FakeDevice.calls = []
     FakeDevice.install_error = None
     monkeypatch.setattr(device_module, "DeviceServices", FakeDevice)
+
+    async def unlocked(udid):
+        return False
+
+    monkeypatch.setattr(setup, "_phone_locked", unlocked)
     args = SimpleNamespace(source=source, home=tmp_path / "home", team="TEAM123", bundle_id="org.example.WDA",
                            udid="USB-1", tunnel=False, headless_assets=False, build_only=False,
                            authentication_key_path=None, authentication_key_id=None,
@@ -89,7 +94,7 @@ async def test_headless_build_copy_is_private_and_installs_exact_verified_produc
     before = pbx.read_bytes()
     seen = []
 
-    async def fake_run(step, command):
+    async def fake_run(step, command, **_):
         seen.append((step, command))
         if step == "apply-runner-patch":
             assert command[:4] == ["patch", "--batch", "--forward", "-p1"]
@@ -132,7 +137,7 @@ async def test_headless_build_copy_is_private_and_installs_exact_verified_produc
 async def test_build_failure_never_installs_or_writes_metadata(project, monkeypatch):
     args, _ = project
 
-    async def fail_build(step, command):
+    async def fail_build(step, command, **_):
         raise RuntimeError("xcodebuild failed")
 
     monkeypatch.setattr(setup, "_run_command", fail_build)
@@ -146,7 +151,7 @@ async def test_build_failure_never_installs_or_writes_metadata(project, monkeypa
 async def test_wrong_product_or_codesign_failure_never_installs(project, monkeypatch):
     args, _ = project
 
-    async def wrong_product(step, command):
+    async def wrong_product(step, command, **_):
         if step == "build-for-testing":
             product(command, "org.other.Runner")
 
@@ -156,7 +161,7 @@ async def test_wrong_product_or_codesign_failure_never_installs(project, monkeyp
     assert FakeDevice.installs == []
     assert not (args.home / "runner.json").exists()
 
-    async def unsigned(step, command):
+    async def unsigned(step, command, **_):
         if step == "build-for-testing":
             product(command)
         elif step == "verify-signature":
@@ -175,7 +180,7 @@ async def test_build_only_verifies_but_does_not_install(project, monkeypatch):
     args.build_only = True
     steps = []
 
-    async def fake_run(step, command):
+    async def fake_run(step, command, **_):
         steps.append(step)
         if step == "build-for-testing":
             assert command[command.index("-destination") + 1] == "platform=iOS,id=USB-1"
@@ -192,7 +197,7 @@ async def test_build_only_verifies_but_does_not_install(project, monkeypatch):
 async def test_partial_authentication_key_is_rejected_before_device_or_build(project, monkeypatch):
     args, _ = project
     args.authentication_key_id = "KEY123"
-    async def unexpected(*_):
+    async def unexpected(*_, **__):
         raise AssertionError("external command attempted")
     monkeypatch.setattr(setup, "_run_command", unexpected)
     with pytest.raises(ValueError, match="together"):
@@ -209,7 +214,7 @@ async def test_paired_network_setup_checks_identity_and_installs_verified_app(pr
     monkeypatch.setattr(NetworkBinding, "for_device", validate)
     steps = []
 
-    async def run(step, command):
+    async def run(step, command, **_):
         steps.append((step, command))
         if step == "build-for-testing":
             product(command)
@@ -399,7 +404,7 @@ async def test_successful_setup_removes_old_builds_but_keeps_the_one_a_running_s
     (args.home / "runner.json").write_text(json.dumps({"udid": "USB-1", "bundleId": "org.example.WDA.xctrunner",
                                                         "appPath": str(previous)}))
 
-    async def fake_run(step, command):
+    async def fake_run(step, command, **_):
         if step == "build-for-testing":
             product(command)
 
@@ -421,7 +426,7 @@ async def test_failed_setup_removes_no_build(project, monkeypatch):
     old = time.time() - 3 * 24 * 3600
     os.utime(stale, (old, old))
 
-    async def fake_run(step, command):
+    async def fake_run(step, command, **_):
         if step == "build-for-testing":
             raise RuntimeError("build failed")
 
@@ -429,3 +434,135 @@ async def test_failed_setup_removes_no_build(project, monkeypatch):
     with pytest.raises(RuntimeError):
         await setup.build_runner(args)
     assert stale.exists()
+
+
+@pytest.mark.asyncio
+async def test_bundle_id_is_derived_from_the_team_when_omitted_and_kept_when_given(project, monkeypatch):
+    args, _ = project
+    args.bundle_id = None
+    seen = []
+
+    async def fake_run(step, command, **_):
+        if step == "build-for-testing":
+            seen.append(command)
+            product(command, "com.team123.iphoneagent.WebDriverAgentRunner.xctrunner")
+
+    monkeypatch.setattr(setup, "_run_command", fake_run)
+    assert await setup.build_runner(args) == 0
+    assert "WDA_PRODUCT_BUNDLE_IDENTIFIER=com.team123.iphoneagent.WebDriverAgentRunner" in seen[0]
+    assert json.loads((args.home / "runner.json").read_text())["bundleId"] == (
+        "com.team123.iphoneagent.WebDriverAgentRunner.xctrunner")
+    assert setup.default_bundle_id("ABCDE12345") == "com.abcde12345.iphoneagent.WebDriverAgentRunner"
+
+
+def test_missing_source_names_the_pinned_clone_recipe(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, "WORKSPACE_WDA_SOURCE", tmp_path / "absent")
+    with pytest.raises(ValueError) as raised:
+        setup.resolve_wda_source(None, tmp_path / "home")
+    message = str(raised.value)
+    assert f"git clone {setup.WDA_REPOSITORY} {tmp_path / 'home' / 'WebDriverAgent'}" in message
+    assert "checkout 8ce9d6f" in message and "--source" in message
+
+
+def test_default_source_is_the_checkout_in_the_state_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup, "WORKSPACE_WDA_SOURCE", tmp_path / "absent")
+    checkout = tmp_path / "home" / "WebDriverAgent"
+    (checkout / "WebDriverAgent.xcodeproj").mkdir(parents=True)
+    assert setup.resolve_wda_source(None, tmp_path / "home") == checkout.resolve()
+    with pytest.raises(ValueError, match="source project missing"):
+        setup.resolve_wda_source(tmp_path / "elsewhere", tmp_path / "home")
+
+
+@pytest.mark.parametrize("revision, warned", [("8ce9d6f0123456789abcdef", False), ("deadbeef0123", True),
+                                              (None, False)])
+def test_source_revision_off_the_pin_is_warned(tmp_path, monkeypatch, capsys, revision, warned):
+    monkeypatch.setattr(setup, "_source_revision", lambda source: revision)
+    setup._check_source_revision(tmp_path)
+    out = capsys.readouterr().out
+    if warned:
+        line = json.loads(out)
+        assert line["warning"] == "wda-revision-mismatch" and line["expected"] == "8ce9d6f"
+        assert line["actual"] == "deadbeef0123"
+    else:
+        assert out == ""
+
+
+def test_source_revision_reads_a_real_checkout(tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    assert len(setup._source_revision(tmp_path)) == 40
+    plain = tmp_path / "plain"
+    (plain / ".git").mkdir(parents=True)  # Not a repository; the parent's must not be used.
+    assert setup._source_revision(plain) is None
+
+
+@pytest.mark.parametrize("log, expected", [
+    ("error: No Account for Team \"X\". Add a new account", "--team"),
+    ("Failed Registering Bundle Identifier: The app identifier cannot be registered to your development team",
+     "--bundle-id"),
+    ("The application could not be launched: Untrusted Developer", "VPN & Device Management"),
+    ("Unlock iPhone to Continue", "locked"),
+    ("actool: No simulator runtime version from [] available to use with iphonesimulator SDK", "--headless-assets"),
+    ("** BUILD FAILED ** something unrelated", None),
+])
+def test_known_build_failures_get_a_targeted_hint(log, expected):
+    hint = setup.diagnose_build_log(log)
+    assert (hint is None) if expected is None else (expected in hint)
+
+
+@pytest.mark.asyncio
+async def test_build_output_goes_to_a_log_and_a_failure_names_it_with_the_fix(tmp_path, capsys):
+    log = tmp_path / "build" / "xcodebuild.log"
+    script = "echo 'error: No signing certificate \"iOS Development\" found'; exit 65"
+    with pytest.raises(RuntimeError) as raised:
+        await setup._run_command("build-for-testing", ["/bin/sh", "-c", script], log_path=log)
+    message = str(raised.value)
+    assert "exit status 65" in message and str(log) in message and "--team" in message
+    assert "No signing certificate" in log.read_text()
+    announced = json.loads(capsys.readouterr().out)
+    assert announced == {"step": "build-for-testing", "command": "/bin/sh", "log": str(log)}
+
+
+@pytest.mark.asyncio
+async def test_locked_phone_stops_setup_before_the_build(project, monkeypatch):
+    args, _ = project
+
+    async def locked(udid):
+        return True
+
+    async def unexpected(*_, **__):
+        raise AssertionError("build started on a locked phone")
+
+    monkeypatch.setattr(setup, "_phone_locked", locked)
+    monkeypatch.setattr(setup, "_run_command", unexpected)
+    with pytest.raises(RuntimeError, match="is locked. Unlock it"):
+        await setup.build_runner(args)
+
+
+@pytest.mark.asyncio
+async def test_headless_build_on_a_locked_phone_warns_and_continues(project, monkeypatch, capsys):
+    args, _ = project
+    args.headless_assets = True
+
+    async def locked(udid):
+        return True
+
+    async def fake_run(step, command, **_):
+        if step == "build-for-testing":
+            product(command)
+
+    monkeypatch.setattr(setup, "_phone_locked", locked)
+    monkeypatch.setattr(setup, "_run_command", fake_run)
+    assert await setup.build_runner(args) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(line.get("warning") == "phone-locked" for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_bundle_id_with_the_runner_suffix_is_refused(project):
+    args, _ = project
+    args.bundle_id = "org.example.WDA.xctrunner"
+    with pytest.raises(ValueError, match="without .xctrunner"):
+        await setup.build_runner(args)

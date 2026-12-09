@@ -260,3 +260,160 @@ async def test_geometry_refresh_failure_invalidates_previous_transform():
     client.state = failed
     with pytest.raises(RuntimeError): await client.screen_geometry()
     with pytest.raises(NativeUnsupported): client._point(10, 20)
+
+
+@pytest.mark.asyncio
+async def test_touch_geometry_is_cached_until_ttl_rotation_or_failed_input(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(native, "time", type("Clock", (), {"monotonic": staticmethod(lambda: clock[0])}))
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    snapshots, sent = [], []
+    async def snapshot():
+        snapshots.append(1)
+        return geometry_state("portrait", 390, 844)
+    async def actions(items, normalize):
+        sent.append(normalize(items[0]["x"], items[0]["y"]))
+        if items[0]["x"] == 7:
+            raise ConnectionError("HID dropped")
+    client.ax.snapshot, client.input.actions = snapshot, actions
+    await client.tap(10, 20)
+    await client.tap(30, 40)
+    assert len(snapshots) == 1 and len(sent) == 2
+    clock[0] += native.TOUCH_GEOMETRY_TTL + .1
+    await client.tap(10, 20)
+    assert len(snapshots) == 2
+    with pytest.raises(ConnectionError):
+        await client.tap(7, 20)
+    await client.tap(10, 20)
+    assert len(snapshots) == 3
+    await client.screen_geometry()  # An explicit refresh always reads AX.
+    assert len(snapshots) == 4
+    client.invalidate_geometry()
+    await client.tap(10, 20)
+    assert len(snapshots) == 5
+
+
+@pytest.mark.asyncio
+async def test_orientation_change_invalidates_cached_touch_geometry(monkeypatch):
+    class Service:
+        SERVICE_NAME = native.OrientationService.SERVICE_NAME
+        def __init__(self, rsd): self.service = self
+        async def connect(self): pass
+        async def close(self): pass
+        async def send_receive_request(self, request):
+            return {"currentDeviceOrientation": "landscapeRight"}
+    monkeypatch.setattr(native, "OrientationService", Service)
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    client._geometry_from_state(geometry_state("portrait", 390, 844))
+    await client.orientation("landscapeRight")
+    assert client._geometry is None
+
+
+@pytest.mark.asyncio
+async def test_lock_uses_wda_short_press(monkeypatch):
+    holds = []
+    class Service:
+        SERVICE_NAME = native.IndigoHIDService.SERVICE_NAME
+        def __init__(self, rsd): pass
+        async def connect(self): pass
+        async def close(self): pass
+        async def send_button(self, page, usage, state): holds.append((usage, state))
+    monkeypatch.setattr(native, "IndigoHIDService", Service)
+    real_sleep = asyncio.sleep
+    async def sleep(seconds):
+        holds.append(seconds)
+        await real_sleep(0)
+    monkeypatch.setattr(native.asyncio, "sleep", sleep)
+    await NativeClient(FakeRSD(), udid="test-udid").global_action("lock")
+    from iphone_agent.wda import LOCK_SECONDS
+    assert holds == [(0x30, native.HID_BUTTON_STATE_DOWN), LOCK_SECONDS, (0x30, native.HID_BUTTON_STATE_UP)]
+    assert LOCK_SECONDS == 0.05
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{"deepLink": "app://x"}, {"url": "app://x"}])
+async def test_deep_link_accepts_wda_parameter_names(params):
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    calls = []
+    async def launch(bundle, url=None): calls.append((bundle, url))
+    client.launch_app = launch
+    await client.dispatch("deep_link", {"bundleId": "example.app", **params})
+    assert calls == [("example.app", "app://x")]
+    with pytest.raises(ValueError, match="intent"):
+        await client.dispatch("deep_link", {"url": "app://x", "action": "android.intent.action.VIEW"})
+
+
+@pytest.mark.asyncio
+async def test_app_switch_matches_wda_press_velocity_and_hold():
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    gestures = []
+    async def snapshot(): return geometry_state("portrait", 390, 844)
+    async def actions(items, normalize): gestures.append(items)
+    client.ax.snapshot, client.input.actions = snapshot, actions
+    await client.dispatch("key", {"key_code": 187})
+    (gesture,) = gestures
+    assert gesture == [
+        {"type": "pointerDown", "x": 195, "y": 843},
+        {"type": "pause", "duration": 50},
+        {"type": "pointerMove", "x": 195, "y": 379, "duration": 464},
+        {"type": "pause", "duration": 200},
+        {"type": "pointerUp", "x": 195, "y": 379},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,meta,text", [(29, 0, "a"), (29, 1, "A"), (29, 0x100000, "A"), (8, 1, "!"),
+                                            (75, 1, '"'), (62, 0, " "), (144, 0, "0"), (56, 0, ".")])
+async def test_printable_keycodes_type_like_wda(code, meta, text):
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    typed = []
+    async def type_text(value, *, clear=False): typed.append(value)
+    client.type_text = type_text
+    await client.dispatch("key", {"key_code": code, "metaState": meta})
+    assert typed == [text]
+
+
+@pytest.mark.asyncio
+async def test_standalone_modifier_keycodes_send_nothing():
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    async def forbidden(*args, **kwargs): pytest.fail("modifier alone must not send input")
+    client.type_text = client._keyboard = client._button = forbidden
+    for code in (57, 59, 113, 117):
+        assert await client.key(code) is None
+
+
+def paste_client(field_texts):
+    client = NativeClient(FakeRSD(), udid="test-udid")
+    old = {"pasteboard": {"items": [native.text_item("keep me")], "metadata": {"nonce": "a", "changeCount": 1}}}
+    owned = {"pasteboard": {"items": [native.text_item("olá")], "metadata": {"nonce": "a", "changeCount": 2}}}
+    values, events = iter([old, owned]), []
+    async def snapshot(*args): return next(values)
+    async def set_clipboard(items, metadata=None):
+        events.append("restore" if items == old["pasteboard"]["items"] else "own")
+        return owned
+    async def keyboard(usages): events.append("paste")
+    async def opened(): pass
+    texts = iter(field_texts)
+    async def ax_snapshot():
+        events.append("ax")
+        return {"a11y_tree": {"focused": True, "text": next(texts), "children": []}}
+    client._clipboard_snapshot, client._clipboard_set, client._keyboard = snapshot, set_clipboard, keyboard
+    client.input.open, client.ax.snapshot = opened, ax_snapshot
+    return client, events
+
+
+@pytest.mark.asyncio
+async def test_unicode_paste_restores_clipboard_once_field_shows_text():
+    client, events = paste_client(["", "hi olá"])
+    await client.type_text("olá")
+    assert events == ["own", "paste", "ax", "ax", "restore"]
+
+
+@pytest.mark.asyncio
+async def test_unicode_paste_restore_wait_is_bounded(monkeypatch):
+    monkeypatch.setattr(native, "PASTE_CONFIRM_SECONDS", 0.12)
+    client, events = paste_client(iter(lambda: "", None))
+    started = asyncio.get_running_loop().time()
+    await client.type_text("olá")
+    assert asyncio.get_running_loop().time() - started < 1
+    assert events[-1] == "restore" and events.count("ax") >= 2

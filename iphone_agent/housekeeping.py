@@ -5,6 +5,7 @@ names is in use, and a directory younger than a day may be a setup still running
 the rest are removed. Recordings are the owner's files, so only finished
 ``recording-*.mp4`` files past an age the owner can change are removed.
 """
+import asyncio
 import json
 import logging
 import os
@@ -154,3 +155,8 @@ def tidy_state_directory(home: Path, keep_recordings_days: float, audit=None) ->
     if audit is not None and any(found.values()):
         audit.append("housekeeping", keepRecordingsDays=keep_recordings_days,
                      **{kind: _total(removed) for kind, removed in found.items()})
+
+
+async def tidy_state_directory_async(home: Path, keep_recordings_days: float, audit=None) -> None:
+    """``tidy_state_directory`` on a worker thread, so a large removal does not hold up the event loop. Never raises."""
+    await asyncio.to_thread(tidy_state_directory, home, keep_recordings_days, audit)

@@ -228,7 +228,7 @@ async def test_a_served_session_makes_no_further_connection_on_close():
     host = cli.DeferredHost(SimpleNamespace(home=HOME), start=start)
     await host.execute("state")
     await host.close()
-    assert runs == [{}]
+    assert len(runs) == 1 and set(runs[0]) == {"on_progress"}  # One run; it only hears startup phases.
 
 
 def test_failure_seen_by_no_caller_is_retrieved_before_retrying():
@@ -324,4 +324,152 @@ async def test_startup_deadline_names_its_last_error_and_transport_advice(option
         await host.execute("state")
     message = str(raised.value)
     assert "within 300s; last error RuntimeError: The iPhone is locked" in message and advice in message
+    await host.close()
+
+
+# The tool surface: discovery without a phone, compact state, typed element taps, observation and errors.
+
+import json  # noqa: E402
+
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
+
+
+class Recorder:
+    def __init__(self, failure=None):
+        self.calls, self.failure = [], failure
+
+    async def execute(self, action, params=None):
+        self.calls.append((action, params))
+        if self.failure is not None:
+            raise self.failure
+        return {"app": "com.example"} if action == "phone_state" else "ok"
+
+
+def structured(raised):
+    text = str(raised.value)  # The SDK puts "Error executing tool <name>: " before the JSON.
+    return json.loads(text[text.index("{"):])
+
+
+async def test_the_server_offers_exactly_the_twelve_tools():
+    tools = {tool.name for tool in await cli.create_mcp(Recorder()).list_tools()}
+    assert tools == {"iphone_capabilities", "iphone_state", "iphone_screenshot", "iphone_tap", "iphone_swipe",
+                     "iphone_type", "iphone_press", "iphone_open", "iphone_action", "iphone_disconnect",
+                     "iphone_tap_element", "iphone_actions"}
+
+
+async def test_actions_tool_lists_the_catalog_without_touching_the_phone():
+    from iphone_agent import actions
+    recorder = Recorder()
+    result = await cli.create_mcp(recorder).call_tool("iphone_actions", {})
+    assert json.loads(result.content[0].text)["actions"] == actions.action_catalog()
+    assert recorder.calls == []
+
+
+async def test_state_is_compact_by_default_and_full_on_request():
+    recorder = Recorder()
+    server = cli.create_mcp(recorder)
+    await server.call_tool("iphone_state", {})
+    await server.call_tool("iphone_state", {"full": True})
+    await server.call_tool("iphone_state", {"compact": False})
+    assert recorder.calls == [("state", {"compact": True}), ("state", None), ("state", None)]
+
+
+async def test_tap_element_passes_only_what_was_given():
+    recorder = Recorder()
+    server = cli.create_mcp(recorder)
+    await server.call_tool("iphone_tap_element", {"ref": "e3"})
+    await server.call_tool("iphone_tap_element", {"label": "OK", "nth": 1})
+    assert recorder.calls == [("tap_element", {"ref": "e3"}), ("tap_element", {"label": "OK", "nth": 1})]
+
+
+@pytest.mark.parametrize("observe, read", [("none", []), ("summary", [("phone_state", None)]),
+                                           ("state", [("state", {"compact": True})])])
+async def test_observe_reads_the_screen_back_only_when_asked(observe, read):
+    recorder = Recorder()
+    result = await cli.create_mcp(recorder).call_tool("iphone_tap", {"x": 1, "y": 2, "observe": observe})
+    assert recorder.calls == [("tap", {"x": 1, "y": 2}), *read]
+    assert ("observed" in json.loads(result.content[0].text)) == (observe != "none")
+
+
+async def test_negative_durations_are_refused_before_the_phone():
+    recorder = Recorder()
+    server = cli.create_mcp(recorder)
+    for tool, arguments in (("iphone_tap", {"x": 1, "y": 2, "hold_ms": -1}),
+                            ("iphone_swipe", {"x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": -5}),
+                            ("iphone_tap_element", {"label": "OK", "nth": -1})):
+        with pytest.raises(ToolError):
+            await server.call_tool(tool, arguments)
+    assert recorder.calls == []
+
+
+async def test_open_description_says_package_lookup_needs_usb():
+    tools = {tool.name: tool for tool in await cli.create_mcp(Recorder()).list_tools()}
+    assert "needs the USB cable" in " ".join(tools["iphone_open"].description.split())
+
+
+async def test_errors_are_json_with_code_retryable_and_hint():
+    from iphone_agent.core import PhoneLocked
+    from iphone_agent.wda import WDAError
+    with pytest.raises(ToolError) as raised:
+        await cli.create_mcp(Recorder(PhoneLocked("The iPhone is locked."))).call_tool("iphone_tap", {"x": 1, "y": 2})
+    error = structured(raised)
+    assert error["code"] == "PhoneLocked" and error["retryable"] is True and "unlock" in error["hint"]
+    assert error["message"] == "PhoneLocked: The iPhone is locked."
+    failure = WDAError("POST", "/session/3F2A-99BC/wda/tap", 500, "unknown error", "bad tap")
+    with pytest.raises(ToolError) as raised:
+        await cli.create_mcp(Recorder(failure)).call_tool("iphone_tap", {"x": 1, "y": 2})
+    error = structured(raised)
+    assert error["code"] == "WDAError" and error["retryable"] is False
+    assert "3F2A-99BC" not in error["message"] and "/session/…/wda/tap" in error["message"]
+    with pytest.raises(ToolError) as raised:
+        await cli.create_mcp(Recorder()).call_tool("iphone_open", {})
+    assert structured(raised)["code"] == "InvalidArguments"
+
+
+async def test_startup_phases_become_progress_for_the_waiting_call_only():
+    heard = []
+    gate = asyncio.Event()
+
+    async def start(args, hold, on_progress=None, **options):
+        on_progress("launching runner")
+        await gate.wait()
+        on_progress("waiting for WDA")
+        await hold(FakeHost([]))
+
+    host = cli.DeferredHost(SimpleNamespace(home=HOME), start=start)
+    calling = asyncio.create_task(host.execute("state", progress=heard.append))
+    await asyncio.sleep(0.05)
+    gate.set()
+    await calling
+    assert heard == ["launching runner", "waiting for WDA"]
+    assert host._listeners == set()
+    await host.execute("state", progress=heard.append)  # Connected: nothing more to report.
+    assert heard == ["launching runner", "waiting for WDA"]
+    await host.close()
+
+
+async def test_mcp_call_turns_startup_phases_into_client_notifications(monkeypatch):
+    from mcp.server.mcpserver import Context
+    sent = []
+
+    async def report_progress(self, progress, total=None, message=None):
+        sent.append(("progress", progress, message))
+
+    async def log(self, level, data, *, logger_name=None):
+        sent.append(("log", level, data))
+
+    monkeypatch.setattr(Context, "report_progress", report_progress)
+    monkeypatch.setattr(Context, "log", log)
+
+    async def start(args, hold, on_progress=None, **options):
+        on_progress("phone locked")
+        await asyncio.sleep(0)
+        await hold(FakeHost([]))
+
+    host = cli.DeferredHost(SimpleNamespace(home=HOME), start=start)
+    await cli.create_mcp(host).call_tool("iphone_capabilities", {})
+    await asyncio.sleep(0.05)
+    assert ("progress", 1, "iPhone: phone locked") in sent
+    assert any(kind == "log" and level == "warning" and "unlock" in text for kind, level, text in
+               [entry for entry in sent if entry[0] == "log"])
     await host.close()

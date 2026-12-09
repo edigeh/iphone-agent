@@ -8,3 +8,4 @@ work/
 dist/
 .ruff_cache/
 *.pyc
+constraints.txt

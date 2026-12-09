@@ -675,9 +675,13 @@ class MessageStore:
                         return {"messages": [self._protocol_message(m) for m in messages],
                                 "cursor": self._notification_cursor(last["id"], last["guid"]), "timedOut": False}
                 raise RuntimeError("MessageStore is closed")
-        except TimeoutError:
-            if position is None or not deadline.expired():
+        except TimeoutError as exc:
+            if not deadline.expired():
                 raise
+            if position is None:
+                raise TimeoutError(f"sms_watch initial backup timed out after {timeout:g} s; no baseline was "
+                                   "established. Retry with a longer timeout, or check the phone's USB "
+                                   "connection and backup trust.") from exc
             return {"messages": [], "cursor": self._notification_cursor(*position), "timedOut": True}
 
     async def watch(self, interval: int = 60):

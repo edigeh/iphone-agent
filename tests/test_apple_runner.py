@@ -648,3 +648,135 @@ async def test_lock_query_that_fails_before_launch_does_not_stop_the_launch(prod
     await runner._prepare_device(12.0)
     assert order == ["lock", "image"]
 
+
+
+# Startup progress, the exit watch and cached binding checks.
+
+def launching(monkeypatch, process):
+    async def verify(self):
+        pass
+
+    async def spawn(*command, **kwargs):
+        return process
+
+    def killpg(pid, sig):
+        process.returncode = -15
+        process.stopped.set()
+
+    monkeypatch.setattr(module.AppleWDARunner, "_verify_signature", verify)
+    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(module.os, "killpg", killpg)
+
+
+async def test_launch_reports_each_phase_and_tells_once_when_xcodebuild_dies(product, monkeypatch):
+    from iphone_agent import network
+    app, _, _, home = product
+    process = RunningProcess()
+    launching(monkeypatch, process)
+    phases, exits = [], []
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([ConnectionError("not yet"), healthy()]), home=home)
+    runner.on_exit = exits.append
+    await runner.open(timeout=2, on_progress=phases.append)
+    assert phases == [module.PHASE_LAUNCHING, module.PHASE_WAITING]
+    assert not runner.exited and runner.exit_code is None
+    network._mounted_images.add(UDID)
+    process.returncode = 65
+    process.stopped.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert exits == [65] and runner.exited and runner.exit_code == 65
+    assert UDID not in network._mounted_images  # The next launch checks the developer image again.
+    with pytest.raises(module.AppleRunnerError, match="exited unexpectedly"):
+        await runner.open(timeout=2)
+    await runner.close()
+    assert exits == [65]
+
+
+async def test_close_is_not_reported_as_a_dead_runner(product, monkeypatch):
+    app, _, _, home = product
+    process = RunningProcess()
+    launching(monkeypatch, process)
+    exits = []
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([healthy()]), home=home)
+    runner.on_exit = exits.append
+    # An adopted WDA has no owned process to watch.
+    await runner.open(timeout=2)
+    assert runner.adopted and not runner.exited
+    await runner.close()
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([ConnectionError("no"), healthy()]), home=home)
+    runner.on_exit = exits.append
+    await runner.open(timeout=2)
+    await runner.close()
+    await asyncio.sleep(0)
+    assert exits == [] and not runner.exited
+
+
+async def test_a_failing_progress_listener_does_not_stop_the_launch(product, monkeypatch):
+    app, _, _, home = product
+    launching(monkeypatch, RunningProcess())
+
+    def broken(phase):
+        raise RuntimeError("listener bug")
+
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([ConnectionError("no"), healthy()]), home=home)
+    await runner.open(timeout=2, on_progress=broken)
+    assert runner.process is not None
+    await runner.close()
+
+
+async def test_preparation_reports_lock_check_image_mount_and_a_locked_phone(product, monkeypatch):
+    from iphone_agent import network
+    app, _, _, home = product
+    locked = [False]
+
+    async def mounted(udid, timeout):
+        pass
+
+    async def passcode_required(udid, timeout):
+        return locked[0]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(network, "ensure_developer_image", mounted)
+    monkeypatch.setattr(network, "device_passcode_required", passcode_required)
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([ConnectionError("no")]), home=home)
+    phases = []
+    runner._on_progress = phases.append
+    await runner._prepare_device(12.0)
+    assert phases == [module.PHASE_CHECKING_LOCK, module.PHASE_MOUNTING_IMAGE]
+    phases.clear()
+    locked[0] = True
+    with pytest.raises(network.DeviceLockedError):
+        await runner._prepare_device(12.0)
+    assert phases == [module.PHASE_CHECKING_LOCK, module.PHASE_LOCKED]
+
+
+async def test_failed_launch_forgets_the_mounted_developer_image(product, monkeypatch):
+    from iphone_agent import network
+    app, _, _, home = product
+    launching(monkeypatch, RunningProcess())
+    network._mounted_images.add(UDID)
+    try:
+        runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, FakeWDA([ConnectionError("offline")]), home=home)
+        with pytest.raises(module.AppleRunnerError, match="did not become ready"):
+            await runner.open(timeout=0.03)
+        assert UDID not in network._mounted_images
+    finally:
+        network._mounted_images.discard(UDID)
+
+
+async def test_probe_checks_the_binding_through_its_cache_outside_the_probe_budget(product):
+    app, _, _, home = product
+    checks = []
+
+    class Binding:
+        async def validate(self, max_age=0.0):
+            checks.append(max_age)
+            await asyncio.sleep(0.05)  # Longer than the probe budget below.
+            return self
+
+    wda = FakeWDA([healthy()])
+    wda.binding = Binding()
+    runner = module.AppleWDARunner(UDID, BUNDLE_ID, app, wda, home=home)
+    assert await runner._probe(timeout=0.02) == healthy()
+    from iphone_agent import network
+    assert checks == [network.VALIDATION_MAX_AGE]

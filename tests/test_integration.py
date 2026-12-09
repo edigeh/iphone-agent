@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -512,6 +513,7 @@ INPUT_PARAMS = {
     "key": {"key": "a"},
     "launch_app": {"bundleId": "com.example.app"},
     "deep_link": {"url": "example://path"},
+    "global_action": {"name": "home"},  # lock and unlock are the exceptions.
 }
 
 
@@ -618,3 +620,146 @@ async def test_activity_from_execute_keeps_the_real_keeper_nudging(tmp_path, mon
         assert keeper.status["idleSeconds"] < 10 and keeper.status["active"]
     finally:
         await controller.close()
+
+
+# The HTTP, JSON-RPC and WebSocket surfaces share one contract and one error shape.
+
+TOKEN = "fixture-token-with-enough-entropy"
+AUTH = {"Authorization": "Bearer " + TOKEN}
+
+
+@asynccontextmanager
+async def served(controller):
+    runner = web.AppRunner(create_app(controller, TOKEN))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        async with ClientSession() as client:
+            yield client, f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    finally:
+        await runner.cleanup()
+
+
+def png(width, height):
+    import io
+    from PIL import Image
+    output = io.BytesIO()
+    Image.new("RGB", (width, height)).save(output, format="PNG")
+    return base64.b64encode(output.getvalue()).decode()
+
+
+async def test_get_query_parameters_are_coerced_to_their_declared_types(stack, monkeypatch):
+    import io
+    from PIL import Image
+    controller, _, _ = stack
+    monkeypatch.setattr(controller.wda, "screenshot", AsyncMock(return_value=png(60, 120)))
+    monkeypatch.setattr(controller.wda, "_screen_size", AsyncMock(return_value=(20.0, 40.0)))
+    async with served(controller) as (client, url):
+        async with client.get(url + "/screenshot?scale=0.5", headers=AUTH) as response:
+            assert response.status == 200, await response.text()
+            data = (await response.json())["result"]
+        async with client.get(url + "/screenshot?scale=tiny", headers=AUTH) as response:
+            assert response.status == 400
+            assert (await response.json())["error"]["type"] == "ValueError"
+    with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+        assert image.size == (10, 20)
+
+
+async def test_empty_post_body_means_no_parameters(stack):
+    controller, seen, _ = stack
+    async with served(controller) as (client, url):
+        async with client.post(url + "/location/reset", headers=AUTH) as response:
+            assert response.status == 200, await response.text()
+        async with client.post(url + "/launch_app", headers=AUTH) as response:
+            body = await response.json()
+            assert response.status == 400
+            assert body["error"]["message"].startswith("Missing parameter 'bundleId'")
+    assert ("DELETE", "/wda/simulatedLocation", None) in seen
+
+
+async def test_auth_and_content_type_failures_use_the_json_error_shape(stack):
+    controller, seen, _ = stack
+    async with served(controller) as (client, url):
+        async with client.post(url + "/tap", json={"x": 1, "y": 2}) as response:
+            assert response.status == 401
+            assert (await response.json())["error"]["type"] == "Unauthorized"
+        async with client.post(url + "/tap", json={"x": 1, "y": 2},
+                               headers={"Authorization": "Bearer wrong-token-of-sufficient-length"}) as response:
+            assert response.status == 401
+        async with client.post(url + "/tap", data="x=1", headers={**AUTH, "Content-Type": "text/plain"}) as response:
+            assert response.status == 415
+            assert (await response.json())["error"]["type"] == "UnsupportedMediaType"
+        async with client.post(url + "/tap", data="{not json", headers={**AUTH, "Content-Type": "application/json"}) as response:
+            assert response.status == 400
+            assert "not valid JSON" in (await response.json())["error"]["message"]
+    assert seen == []
+
+
+async def test_rpc_maps_parse_errors_and_bad_requests_to_their_codes(stack):
+    controller, _, _ = stack
+    async with served(controller) as (client, url):
+        async def post(data):
+            async with client.post(url + "/rpc", data=data, headers={**AUTH, "Content-Type": "application/json"}) as r:
+                return await r.json()
+        assert (await post("{oops"))["error"]["code"] == -32700
+        assert (await post(json.dumps({"id": 1, "params": {}})))["error"]["code"] == -32600
+        assert (await post(json.dumps({"id": 2, "method": 5})))["error"]["code"] == -32600
+        assert (await post(json.dumps({"id": 3, "method": "portal.Tapp"})))["error"]["code"] == -32601
+        response = await post(json.dumps({"id": 4, "method": "app/deep-link", "params": {}}))
+        assert response["error"]["code"] == -32602 and "Missing parameter 'url'" in response["error"]["message"]
+
+
+@pytest.mark.parametrize("method,action", [
+    ("portal/longPress", "long_press"), ("portal/tapElement", "tap_element"), ("portal/touchActions", "touch_actions"),
+    ("portal/screenGeometry", "screen_geometry"), ("app/deepLink", "deep_link"), ("app/deep-link", "deep_link"),
+    ("tap_element", "tap_element"), ("long_press", "long_press"),
+])
+def test_rpc_method_spellings_reach_their_action(method, action):
+    from iphone_agent.server import normalize_method
+    from iphone_agent.core import RPC_ACTIONS
+    normalized = normalize_method(method)
+    assert RPC_ACTIONS.get(normalized, normalized) == action
+
+
+@pytest.mark.parametrize("path,body,wda_path", [
+    ("/long_press", {"x": 1, "y": 2, "durationMs": 500}, "/mobilerun/actions?scale=1"),
+    ("/touch_actions", {"actions": [{"type": "pointerDown", "x": 1, "y": 2}]}, "/mobilerun/actions?scale=1"),
+    ("/app/deepLink", {"url": "example://x"}, "/session/fixture-session/url"),
+    ("/app/deep-link", {"deepLink": "example://x"}, "/session/fixture-session/url"),
+])
+async def test_rest_routes_for_every_input_action(stack, path, body, wda_path):
+    controller, seen, _ = stack
+    async with served(controller) as (client, url):
+        async with client.post(url + path, json=body, headers=AUTH) as response:
+            assert response.status == 200, await response.text()
+    assert any(request[1] == wda_path for request in seen)
+
+
+async def test_timeout_maps_to_504_and_unknown_action_to_404_with_suggestions(stack):
+    controller, _, _ = stack
+    controller.wda.state = AsyncMock(side_effect=TimeoutError("state did not finish"))
+    async with served(controller) as (client, url):
+        async with client.get(url + "/state", headers=AUTH) as response:
+            assert response.status == 504
+            assert (await response.json())["error"]["type"] == "TimeoutError"
+        async with client.post(url + "/execute", json={"action": "tap_elemnt"}, headers=AUTH) as response:
+            assert response.status == 404
+            assert "did you mean tap_element" in (await response.json())["error"]["message"]
+        async with client.get(url + "/actions", headers=AUTH) as response:
+            names = {entry["name"] for entry in (await response.json())["result"]}
+            assert {"tap", "tap_element", "deep_link"} <= names
+
+
+@pytest.mark.parametrize("how", ["subprotocol", "query"])
+async def test_websocket_accepts_the_token_where_browsers_can_send_it(stack, how):
+    controller, _, _ = stack
+    async with served(controller) as (client, url):
+        options = ({"protocols": ("bearer." + TOKEN,)} if how == "subprotocol" else {})
+        target = url + "/ws" + (f"?token={TOKEN}" if how == "query" else "")
+        async with client.ws_connect(target, **options) as ws:
+            await ws.send_json({"jsonrpc": "2.0", "id": 1, "method": "version"})
+            assert "result" in await ws.receive_json()
+        with pytest.raises(Exception):
+            async with client.ws_connect(url + "/ws?token=wrong-token-of-sufficient-length"):
+                pass

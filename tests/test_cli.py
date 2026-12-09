@@ -25,7 +25,7 @@ def args(home: Path, *, no_keep_awake=True):
     return SimpleNamespace(
         command="mcp", home=home, udid=UDID, paired_network=True, wda_url=None,
         wda_port=8123, startup_timeout=37.0, runner_bundle_id=BUNDLE, no_keep_awake=no_keep_awake,
-        native_rsd_host=None, native_rsd_port=58783, native_width=None, native_height=None,
+        native_rsd_host=None, native_rsd_port=58783,
         sms_backup_dir=None, allow_erase=False,
     )
 
@@ -149,7 +149,7 @@ def fakes(monkeypatch):
             self.home, self.bind_host, self.port = home, bind_host, port
             events.append("runner.init")
 
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             self.timeout = timeout
             events.append("runner.open")
 
@@ -307,7 +307,7 @@ def watch_runner_launches(monkeypatch, error=None):
     real_sleep = asyncio.sleep
 
     class Failing(base):
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             steps.append("launch")
             if error is not None:
                 raise error
@@ -346,14 +346,14 @@ async def test_network_fallback_uses_the_cable_then_the_paired_network_after_unp
     await cli.run_controller(fallback_args(tmp_path))
     usb_runner, network_runner = state["runners"]
     assert usb_runner.bind_host == "127.0.0.1" and network_runner.bind_host == HOST
-    assert events.count("device.usb_present") == 2 and events.count("binding.for_device") == 1
+    assert events.count("device.usb_present") == 3 and events.count("binding.for_device") == 1  # Two misses mean unplugged.
     assert events.index("usb-forward.init") < events.index("binding.for_device")
 
 
 @pytest.mark.parametrize("mode, error, switches", [
     ("fallback", "connection", True),
     ("fallback", "wda", False),  # The phone answered; the link is fine.
-    ("usb", "connection", False),  # USB-only mode has no other link to move to.
+    ("usb", "connection", True),  # USB-only mode reconnects over USB.
 ])
 async def test_network_fallback_moves_to_the_paired_network_when_the_usb_link_drops(
         usb_fakes, tmp_path, monkeypatch, mode, error, switches):
@@ -372,7 +372,8 @@ async def test_network_fallback_moves_to_the_paired_network_when_the_usb_link_dr
         assert (recovery is not None) == switches
         if switches:
             await recovery
-            assert first.transport == "USB" and host.controller.transport == "paired-network"
+            moved = "paired-network" if mode == "fallback" else "USB"
+            assert first.transport == "USB" and host.controller.transport == moved
             await host.execute("tap", {"x": 3, "y": 4})
             assert state["effects"] == [(1, "tap", {"x": 3, "y": 4})]
 
@@ -390,7 +391,7 @@ def hold_wda_wait(monkeypatch, events, *, until=None):
     runner_type = apple_runner.AppleWDARunner
 
     class Waiting(runner_type):
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             await super().open(timeout=timeout)
             if self.bind_host != "127.0.0.1":
                 return
@@ -600,7 +601,7 @@ async def test_other_modes_do_not_recheck_usb_during_the_wda_wait(usb_fakes, tmp
     runner_type = apple_runner.AppleWDARunner
 
     class Waiting(runner_type):
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             await super().open(timeout=timeout)
             await asyncio.sleep(0.05)
 
@@ -621,7 +622,7 @@ async def test_fallback_attempt_already_on_the_network_does_not_watch_the_cable(
     runner_type = apple_runner.AppleWDARunner
 
     class Waiting(runner_type):
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             await super().open(timeout=timeout)
             await asyncio.sleep(0.05)
 
@@ -629,7 +630,7 @@ async def test_fallback_attempt_already_on_the_network_does_not_watch_the_cable(
     monkeypatch.setattr(cli, "USB_RECHECK_INTERVAL", 0.001)
     used = usb_readings(monkeypatch, [], False)
     await asyncio.wait_for(cli.run_controller(fallback_args(tmp_path)), 10)
-    assert used == [False] and len(state["runners"]) == 1  # Only the choice of link read it.
+    assert used == [False, False] and len(state["runners"]) == 1  # Only the choice of link read it, twice.
     assert state["controller"].transport == "paired-network"
 
 
@@ -640,7 +641,7 @@ async def test_runner_failure_during_the_usb_wait_is_reported_as_itself(usb_fake
     runner_type = apple_runner.AppleWDARunner
 
     class Failing(runner_type):
-        async def open(self, *, timeout=120):
+        async def open(self, *, timeout=120, on_progress=None):
             raise apple_runner.AppleRunnerError("xcodebuild exited")
 
     monkeypatch.setattr(apple_runner, "AppleWDARunner", Failing)
@@ -655,7 +656,7 @@ async def test_startup_deadline_during_the_usb_wait_is_still_the_startup_timeout
     saved_runner(tmp_path)
     hold_wda_wait(monkeypatch, events)
     usb_readings(monkeypatch, [], True)
-    with pytest.raises(TimeoutError, match="within 37s"):
+    with pytest.raises(TimeoutError, match=r"within 0.05s \(--startup-timeout 37s\)"):
         await asyncio.wait_for(cli.run_controller(fallback_args(tmp_path), first_connect_timeout=0.05), 10)
     assert events.count("usb-wait.stopped") == 1 and "runner.close" in events
 
@@ -1042,7 +1043,7 @@ async def test_deadline_during_an_attempt_reports_the_last_wait_reason(fakes, tm
     state["resolve_errors"] = [network.DeveloperImageLockedError("The iPhone is locked; unlock the phone")]
     monkeypatch.setattr(cli, "STARTUP_POLL_INTERVAL", 0.001)
 
-    async def hang(self, *, timeout=120):
+    async def hang(self, *, timeout=120, on_progress=None):
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(apple_runner.AppleWDARunner, "open", hang)
@@ -1388,11 +1389,290 @@ async def test_housekeeping_runs_after_the_first_connect_outside_its_deadline(fa
     assert events.count("tidy") == 1 and events.index("wda.status") < events.index("tidy") < events.index("mcp.run")
 
 
-def test_setup_requires_an_explicit_webdriveragent_source(monkeypatch, tmp_path, capsys):
-    built = []
-    monkeypatch.setattr("iphone_agent.setup.build_runner", lambda *a, **k: built.append(a))
-    monkeypatch.setattr("sys.argv", ["iphone-agent", "--home", str(tmp_path), "setup", "--team", "TEAMID1234"])
-    with pytest.raises(SystemExit) as exited:
-        cli.main()
-    assert exited.value.code == 2 and not built
-    assert "--source" in capsys.readouterr().err
+# The command line: help, --home placement, removed flags and the phone-free subcommands.
+
+def parse(*arguments):
+    return cli.build_parser().parse_args(list(arguments))
+
+
+def test_home_is_accepted_before_or_after_every_subcommand(tmp_path):
+    for command in (["devices"], ["doctor"], ["audit"], ["serve"], ["mcp"], ["call", "--list"],
+                    ["setup", "--team", "T"]):
+        assert parse("--home", str(tmp_path), *command).home == tmp_path
+        assert parse(*command, "--home", str(tmp_path)).home == tmp_path
+        assert parse(*command).home == cli.DEFAULT_HOME
+
+
+def test_unused_flags_are_gone_and_new_ones_have_defaults(capsys):
+    assert parse("mcp").wait_for_phone == 0.0 and parse("serve", "--wait-for-phone", "30").wait_for_phone == 30.0
+    assert parse("serve").port == 8742
+    for arguments in (["mcp", "--port", "1"], ["mcp", "--host", "x"], ["serve", "--native-width", "390"]):
+        with pytest.raises(SystemExit) as exited:
+            parse(*arguments)
+        assert exited.value.code == 2
+    setup = parse("setup", "--team", "T")
+    assert setup.source is None and setup.bundle_id is None
+
+
+def test_version_and_help_describe_both_links_and_the_workflow(capsys):
+    with pytest.raises(SystemExit):
+        parse("--version")
+    assert capsys.readouterr().out.startswith("iphone-agent ")
+    with pytest.raises(SystemExit):
+        parse("--help")
+    text = " ".join(capsys.readouterr().out.split())
+    assert "USB" in text and "paired network" in text
+    assert "doctor" in text and "setup --team TEAM" in text and "serve" in text and "mcp" in text
+
+
+async def test_audit_reports_a_missing_journal(tmp_path, capsys):
+    options = parse("--home", str(tmp_path), "audit")
+    assert await cli.run(options) == 0
+    assert json.loads(capsys.readouterr().out)["journal"] == "missing"
+
+
+async def test_call_without_a_token_creates_nothing_and_says_why(tmp_path, monkeypatch):
+    monkeypatch.delenv("IPHONE_AGENT_TOKEN", raising=False)
+    home = tmp_path / "absent"
+    with pytest.raises(RuntimeError, match="no token in .*absent; is serve running with this --home"):
+        await cli.run(parse("--home", str(home), "call", "state"))
+    assert not home.exists()
+
+
+async def test_call_list_needs_no_server(tmp_path, capsys):
+    assert await cli.run(parse("--home", str(tmp_path), "call", "--list")) == 0
+    names = {entry["name"] for entry in json.loads(capsys.readouterr().out)}
+    assert {"tap", "state", "tap_element"} <= names and not (tmp_path / "token").exists()
+
+
+async def test_call_to_no_server_names_the_url_and_serve(tmp_path, monkeypatch):
+    monkeypatch.setenv("IPHONE_AGENT_TOKEN", "t")
+    with pytest.raises(ConnectionError, match=r"no controller at http://127.0.0.1:9; start 'iphone-agent serve'"):
+        await cli.run(parse("--home", str(tmp_path), "call", "state", "--url", "http://127.0.0.1:9"))
+
+
+# Doctor: one status per check, with the next step, and exit 3 when not ready.
+
+def doctor_phone(monkeypatch, tmp_path, *, developer_mode=True, locked=False, runner=True):
+    from iphone_agent import setup as setup_module
+
+    class Phone:
+        def __init__(self, udid):
+            self.udid = udid
+
+        @staticmethod
+        async def discover():
+            return [{"udid": UDID, "connection_type": "USB", "device_id": 1}]
+
+        async def info(self):
+            return {"ProductType": "iPhone15,2", "ProductVersion": "17.5"}
+
+        async def developer_mode(self):
+            return developer_mode
+
+        async def close(self):
+            pass
+
+    async def xcode():
+        return "/Applications/Xcode.app/Contents/Developer"
+
+    async def lock_state(udid):
+        return locked
+
+    monkeypatch.setattr(cli, "DeviceServices", Phone)
+    monkeypatch.setattr(cli, "_xcode_path", xcode)
+    monkeypatch.setattr(cli, "_phone_locked", lock_state)
+    source = tmp_path / "WebDriverAgent"
+    (source / "WebDriverAgent.xcodeproj").mkdir(parents=True)
+    monkeypatch.setattr(setup_module, "WORKSPACE_WDA_SOURCE", tmp_path / "absent")
+    if runner:
+        saved_runner(tmp_path)
+
+
+async def test_doctor_is_ready_when_every_check_passes(monkeypatch, tmp_path, capsys):
+    doctor_phone(monkeypatch, tmp_path)
+    assert await cli.run(parse("--home", str(tmp_path), "doctor")) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ready"] is True and result["udid"] == UDID
+    assert {name: check["status"] for name, check in result["checks"].items()} == {
+        "xcode": "ok", "devices": "ok", "paired": "ok", "developerMode": "ok", "locked": "ok",
+        "runner": "ok", "wdaSource": "ok"}
+
+
+async def test_doctor_fails_with_developer_mode_off_and_exits_3(monkeypatch, tmp_path, capsys):
+    doctor_phone(monkeypatch, tmp_path, developer_mode=False, locked=True)
+    assert await cli.run(parse("--home", str(tmp_path), "doctor")) == cli.DOCTOR_NOT_READY == 3
+    result = json.loads(capsys.readouterr().out)
+    checks = result["checks"]
+    assert checks["developerMode"]["status"] == "fail" and "Developer Mode" in checks["developerMode"]["next"]
+    assert checks["locked"]["status"] == "warn" and result["ready"] is False
+    assert any(step.startswith("developerMode:") for step in result["next"])
+
+
+async def test_doctor_names_a_runner_of_another_phone_and_an_unknown_udid(monkeypatch, tmp_path, capsys):
+    doctor_phone(monkeypatch, tmp_path, runner=False)
+    (tmp_path / "runner.json").write_text(json.dumps({"udid": "OTHER", "bundleId": BUNDLE}))
+    result = await cli.doctor(None, tmp_path)
+    assert result["checks"]["runner"]["status"] == "fail" and "--home <dir> setup --udid" in result["checks"]["runner"]["next"]
+    result = await cli.doctor("NOT-HERE", tmp_path)
+    assert result["checks"]["devices"]["status"] == "fail" and result["checks"]["paired"]["status"] == "skipped"
+    assert result["ready"] is False
+
+
+# Saved runner errors.
+
+async def test_runner_of_another_phone_points_at_a_separate_home(usb_fakes, tmp_path):
+    (tmp_path / "runner.json").write_text(json.dumps({"udid": "OTHER", "bundleId": BUNDLE, "appPath": "/signed/app"}))
+    options = args(tmp_path)
+    options.paired_network = False
+    with pytest.raises(cli.SetupError) as raised:
+        await cli.run_controller(options)
+    message = str(raised.value)
+    assert "different iPhone" in message and f"--home <dir> setup --udid {UDID}" in message
+    assert "--runner-bundle-id" not in message
+
+
+async def test_corrupt_runner_json_names_the_file_and_setup(usb_fakes, tmp_path):
+    (tmp_path / "runner.json").write_text("{not json")
+    with pytest.raises(cli.SetupError, match=r"runner.json is not valid JSON.*setup again"):
+        await cli.run_controller(args(tmp_path))
+
+
+@pytest.mark.parametrize("given", [BUNDLE, BUNDLE.removesuffix(".xctrunner")])
+async def test_runner_bundle_id_works_with_or_without_the_xctrunner_suffix(fakes, tmp_path, given):
+    events, state = fakes
+    saved_runner(tmp_path)
+    options = args(tmp_path)
+    options.runner_bundle_id = given
+    await cli.run_controller(options)
+    assert state["runner"].bundle_id == BUNDLE
+
+
+# Startup progress and runtime recovery hooks.
+
+async def test_startup_phases_reach_the_listener_including_a_locked_phone_at_once(fakes, tmp_path, monkeypatch):
+    events, state = fakes
+    saved_runner(tmp_path)
+    monkeypatch.setattr(cli, "STARTUP_POLL_INTERVAL", 0.001)
+    state["resolve_errors"] = [network.DeviceLockedError("locked")]
+    phases = []
+
+    async def open_reporting(self, *, timeout=120, on_progress=None):
+        on_progress(apple_runner.PHASE_LAUNCHING)
+        on_progress(apple_runner.PHASE_WAITING)
+
+    monkeypatch.setattr(apple_runner.AppleWDARunner, "open", open_reporting)
+    await cli.run_controller(args(tmp_path), on_progress=phases.append)
+    assert phases == ["phone locked", "launching runner", "waiting for WDA"]
+
+
+async def test_serve_writes_startup_phases_to_stderr_and_only_the_ready_line_to_stdout(fakes, tmp_path, monkeypatch, capsys):
+    events, state = fakes
+    saved_runner(tmp_path)
+
+    async def open_reporting(self, *, timeout=120, on_progress=None):
+        on_progress(apple_runner.PHASE_WAITING)
+
+    monkeypatch.setattr(apple_runner.AppleWDARunner, "open", open_reporting)
+    options = args(tmp_path)
+    options.command, options.host, options.port = "serve", "127.0.0.1", 0
+
+    serving = asyncio.create_task(cli.run_controller(options))
+    try:
+        while not (tmp_path / "token").exists():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+    captured = capsys.readouterr()
+    assert json.loads(captured.err.strip().splitlines()[0]) == {"status": "starting", "phase": "waiting for WDA",
+                                                                 "udid": UDID}
+    assert [json.loads(line)["status"] for line in captured.out.strip().splitlines()] == ["ready"]
+
+
+async def test_runner_exit_after_startup_starts_a_reconnect(fakes, tmp_path, monkeypatch):
+    events, state = fakes
+    saved_runner(tmp_path)
+
+    async def exercise(host):
+        first = host.controller
+        state["runners"][0].on_exit(65)
+        recovery = host._recovery_task
+        assert recovery is not None and first.connection_status["status"] == "recovering"
+        await recovery
+        assert host.controller is not first and len(state["runners"]) == 2
+        state["runners"][0].on_exit(65)  # A replaced session's runner starts nothing.
+        assert host._recovery_task is None or host._recovery_task.done()
+
+    monkeypatch.setattr(cli, "run_mcp", exercise)
+    await cli.run_controller(args(tmp_path))
+
+
+async def test_keep_awake_losing_the_link_starts_a_reconnect(fakes, tmp_path, monkeypatch):
+    events, state = fakes
+    saved_runner(tmp_path)
+    seen = {}
+
+    class Keeper:
+        status = {"active": True}
+
+        def __init__(self, wda, *, idle_limit, busy, on_connection_lost):
+            seen.setdefault("callbacks", []).append(on_connection_lost)
+
+        def activity(self):
+            pass
+
+        async def open(self):
+            return self
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(keepawake, "ActivityKeepAwake", Keeper)
+
+    async def exercise(host):
+        first = host.controller
+        seen["callbacks"][0](ConnectionResetError("link down"))
+        await host._recovery_task
+        assert host.controller is not first
+
+    monkeypatch.setattr(cli, "run_mcp", exercise)
+    await cli.run_controller(args(tmp_path, no_keep_awake=False))
+    assert len(seen["callbacks"]) == 2
+
+
+async def test_wait_for_phone_asks_an_idle_holder_and_connects_when_it_lets_go(fakes, tmp_path, monkeypatch):
+    from iphone_agent import locks
+    events, state = fakes
+    saved_runner(tmp_path)
+    monkeypatch.setattr(locks, "LOCK_POLL_INTERVAL", 0.01, raising=False)
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "other")
+    await holder.acquire(0.1)
+
+    def let_go_when_asked():
+        # Another process asks; this test's own pid is filtered out, so read the file directly.
+        if holder.handoff_path.exists():
+            holder.release()
+        else:
+            asyncio.get_running_loop().call_later(0.01, let_go_when_asked)
+
+    options = args(tmp_path)
+    options.wait_for_phone = 5.0
+    asyncio.get_running_loop().call_later(0.01, let_go_when_asked)
+    await asyncio.wait_for(cli.run_controller(options), 10)
+    assert "mcp.run" in events and not holder.handoff_path.exists()
+
+
+async def test_phone_held_without_wait_for_phone_is_refused_at_once(fakes, tmp_path):
+    from iphone_agent import locks
+    events, _ = fakes
+    saved_runner(tmp_path)
+    holder = locks.PhoneLock(UDID, mode="mcp", home=tmp_path / "other")
+    await holder.acquire(0.1)
+    try:
+        with pytest.raises(locks.PhoneBusy):
+            await cli.run_controller(args(tmp_path))
+        assert not holder.handoff_path.exists() and "binding.for_device" not in events
+    finally:
+        holder.release()
